@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createClient } from '@supabase/supabase-js';
 import { z } from 'zod';
 import type { ServerEnv } from '../../config/env.ts';
-import { hasPermission } from '../../lib/rbac.ts';
+import { tenantHasPermission } from '../../lib/rbac.ts';
 import { ApiError } from '../../middleware/error-handler.ts';
 import type { ActiveTenantMembership } from '../identity/identity.types.ts';
 
@@ -173,9 +173,9 @@ export class StorageAuthorizationService {
       throw new ApiError(400, 'VALIDATION_ERROR', `Unsupported MIME type: ${input.mimeType}.`);
     }
 
-    // Approved Stage 07 RBAC scoping for Storage uploads
+    // Approved 5-Role Granular RBAC scoping for Storage uploads
     if (input.entityType === 'business_logo') {
-      if (!hasPermission(tenant.role, 'settings.manage')) {
+      if (!tenantHasPermission(tenant, 'settings.manage')) {
         throw new ApiError(
           403,
           'PERMISSION_DENIED',
@@ -183,10 +183,33 @@ export class StorageAuthorizationService {
         );
       }
     } else if (input.entityType === 'receipt_pdf') {
-      if (!hasPermission(tenant.role, 'receipts.view')) {
+      if (!tenantHasPermission(tenant, 'receipts.view')) {
         throw new ApiError(403, 'PERMISSION_DENIED', 'Role cannot store receipt PDFs.');
       }
-    } else if (!hasPermission(tenant.role, 'attachments.manage')) {
+    } else if (input.entityType === 'expense') {
+      if (
+        !tenantHasPermission(tenant, 'expenses.create') ||
+        !tenantHasPermission(tenant, 'attachments.manage')
+      ) {
+        throw new ApiError(
+          403,
+          'PERMISSION_DENIED',
+          'Role lacks permission to upload expense attachments.',
+        );
+      }
+    } else if (input.entityType === 'product' || input.entityType === 'restock_batch') {
+      if (
+        (!tenantHasPermission(tenant, 'products.manage') &&
+          !tenantHasPermission(tenant, 'inventory.receive_and_adjust')) ||
+        !tenantHasPermission(tenant, 'attachments.manage')
+      ) {
+        throw new ApiError(
+          403,
+          'PERMISSION_DENIED',
+          `Role lacks permission to upload ${input.entityType} attachments.`,
+        );
+      }
+    } else if (!tenantHasPermission(tenant, 'attachments.manage')) {
       throw new ApiError(
         403,
         'PERMISSION_DENIED',
@@ -212,6 +235,34 @@ export class StorageAuthorizationService {
     input: z.infer<typeof RequestDownloadUrlSchema>,
   ) {
     const { entityType } = assertTenantScopedStoragePath(input.storagePath, tenant.businessId);
+
+    if (entityType === 'expense' && !tenantHasPermission(tenant, 'expenses.view')) {
+      throw new ApiError(
+        403,
+        'PERMISSION_DENIED',
+        'Account lacks permission to download expense attachments.',
+      );
+    }
+
+    if (
+      (entityType === 'product' || entityType === 'restock_batch') &&
+      !tenantHasPermission(tenant, 'products.view_selling') &&
+      !tenantHasPermission(tenant, 'inventory.view')
+    ) {
+      throw new ApiError(
+        403,
+        'PERMISSION_DENIED',
+        `Account lacks permission to download ${entityType} attachments.`,
+      );
+    }
+
+    if (entityType === 'receipt_pdf' && !tenantHasPermission(tenant, 'receipts.view')) {
+      throw new ApiError(
+        403,
+        'PERMISSION_DENIED',
+        'Account lacks permission to download receipt PDFs.',
+      );
+    }
 
     // Cashiers may download only receipt PDFs or business logos for receipt rendering
     if (

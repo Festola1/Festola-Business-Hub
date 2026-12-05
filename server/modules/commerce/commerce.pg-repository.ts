@@ -8,8 +8,12 @@ import type {
   BusinessDebtPaymentListItem,
   BusinessLocationRecord,
   BusinessTaxAndStockConfig,
+  CustomerDebtAdjustmentRecord,
   CustomerDebtPaymentRecord,
   CustomerRecord,
+  CustomerReminderRecord,
+  ExpenseAttachmentRecord,
+  ExpenseAttachmentSummary,
   ExpenseCategoryRecord,
   ExpenseRecord,
   NotificationRecord,
@@ -47,6 +51,7 @@ function mapProductRow(row: Record<string, unknown>): ProductRecord {
     barcode: row.barcode ? String(row.barcode) : null,
     name: String(row.name),
     unit: String(row.unit),
+    imageUrl: row.image_url ? String(row.image_url) : null,
     sellingPrice: String(row.selling_price),
     costPrice: String(row.cost_price),
     weightedAvgCost: String(row.weighted_avg_cost ?? row.cost_price ?? '0.00'),
@@ -524,10 +529,10 @@ export class PgCommerceRepository implements CommerceRepository {
       async insertProduct(record) {
         await client.query(
           `INSERT INTO public.products (
-             id, business_id, category_id, sku, barcode, name, unit,
+             id, business_id, category_id, sku, barcode, name, unit, image_url,
              selling_price, cost_price, reorder_level, is_tax_exempt, is_active
            )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
           [
             record.id,
             record.businessId,
@@ -536,6 +541,7 @@ export class PgCommerceRepository implements CommerceRepository {
             record.barcode,
             record.name,
             record.unit,
+            record.imageUrl ?? null,
             record.sellingPrice,
             record.costPrice,
             record.reorderLevel,
@@ -575,11 +581,12 @@ export class PgCommerceRepository implements CommerceRepository {
                   barcode = CASE WHEN $7::boolean THEN $8 ELSE barcode END,
                   name = COALESCE($9, name),
                   unit = COALESCE($10, unit),
-                  selling_price = COALESCE($11, selling_price),
-                  cost_price = COALESCE($12, cost_price),
-                  reorder_level = COALESCE($13, reorder_level),
-                  is_tax_exempt = COALESCE($14, is_tax_exempt),
-                  is_active = COALESCE($15, is_active),
+                  image_url = CASE WHEN $11::boolean THEN $12 ELSE image_url END,
+                  selling_price = COALESCE($13, selling_price),
+                  cost_price = COALESCE($14, cost_price),
+                  reorder_level = COALESCE($15, reorder_level),
+                  is_tax_exempt = COALESCE($16, is_tax_exempt),
+                  is_active = COALESCE($17, is_active),
                   updated_at = NOW()
             WHERE business_id = $1 AND id = $2
             RETURNING id`,
@@ -594,6 +601,8 @@ export class PgCommerceRepository implements CommerceRepository {
             patch.barcode ?? null,
             patch.name ?? null,
             patch.unit ?? null,
+            patch.imageUrl !== undefined,
+            patch.imageUrl ?? null,
             patch.sellingPrice ?? null,
             patch.costPrice ?? null,
             patch.reorderLevel ?? null,
@@ -701,6 +710,21 @@ export class PgCommerceRepository implements CommerceRepository {
             createdAt: toIso(r.created_at),
           })),
         };
+      },
+
+      async getStockLedgerSumsByProduct(businessId) {
+        const res = await client.query(
+          `SELECT product_id, COALESCE(SUM(quantity_delta), 0)::numeric(18, 3)::text AS ledger_sum
+             FROM public.stock_movements
+            WHERE business_id = $1
+            GROUP BY product_id`,
+          [businessId],
+        );
+        const sums = new Map<string, string>();
+        for (const row of res.rows) {
+          sums.set(String(row.product_id), String(row.ledger_sum));
+        }
+        return sums;
       },
 
       async insertRestockBatch(record): Promise<RestockBatchRecord> {
@@ -1101,7 +1125,7 @@ export class PgCommerceRepository implements CommerceRepository {
              FROM public.customers
             WHERE business_id = $1
               AND ($2::boolean IS NULL OR $2 = FALSE OR outstanding_balance > 0)
-              AND ($3::text IS NULL OR full_name ILIKE '%' || $3 || '%' OR phone ILIKE '%' || $3 || '%')
+              AND ($3::text IS NULL OR full_name ILIKE '%' || $3 || '%' OR phone ILIKE '%' || $3 || '%' OR email ILIKE '%' || $3 || '%')
             ORDER BY full_name ASC
             LIMIT $4 OFFSET $5`,
           [businessId, opts.hasDebtOnly ?? null, opts.search ?? null, opts.limit, opts.offset],
@@ -1267,22 +1291,69 @@ export class PgCommerceRepository implements CommerceRepository {
           `SELECT * FROM public.customer_debt_payments WHERE business_id = $1 AND customer_id = $2 ORDER BY paid_at DESC`,
           [businessId, customerId],
         );
-        return res.rows.map((r) => ({
-          id: String(r.id),
-          businessId: String(r.business_id),
-          customerId: String(r.customer_id),
-          amount: String(r.amount),
-          method: String(r.payment_method) as CustomerDebtPaymentRecord['method'],
-          referenceNote: r.reference_note ? String(r.reference_note) : null,
-          status: String(r.status) as CustomerDebtPaymentRecord['status'],
-          reversalReason: r.reversal_reason ? String(r.reversal_reason) : null,
-          reversedBy: r.reversed_by ? String(r.reversed_by) : null,
-          reversedAt: toIsoOrNull(r.reversed_at),
-          collectedBy: String(r.collected_by),
-          paidAt: toIso(r.paid_at),
-          allocations: [],
-          receipt: null,
-        }));
+        if (res.rows.length === 0) return [];
+        const paymentIds = res.rows.map((r) => String(r.id));
+        const [allocRes, receiptRes] = await Promise.all([
+          client.query(
+            `SELECT * FROM public.customer_debt_allocations
+              WHERE business_id = $1 AND debt_payment_id = ANY($2::uuid[])`,
+            [businessId, paymentIds],
+          ),
+          client.query(
+            `SELECT * FROM public.receipts
+              WHERE business_id = $1 AND debt_payment_id = ANY($2::uuid[])`,
+            [businessId, paymentIds],
+          ),
+        ]);
+        const allocByPayment = new Map<string, CustomerDebtPaymentRecord['allocations']>();
+        for (const a of allocRes.rows) {
+          const pid = String(a.debt_payment_id);
+          const list = allocByPayment.get(pid) ?? [];
+          list.push({
+            id: String(a.id),
+            businessId: String(a.business_id),
+            debtPaymentId: pid,
+            saleId: String(a.sale_id),
+            allocatedAmount: String(a.allocated_amount),
+            createdAt: toIso(a.created_at),
+          });
+          allocByPayment.set(pid, list);
+        }
+        const receiptByPayment = new Map<string, ReceiptRecord>();
+        for (const rc of receiptRes.rows) {
+          if (rc.debt_payment_id) {
+            receiptByPayment.set(String(rc.debt_payment_id), {
+              id: String(rc.id),
+              businessId: String(rc.business_id),
+              receiptNumber: String(rc.receipt_number),
+              receiptType: String(rc.receipt_type) as ReceiptRecord['receiptType'],
+              saleId: rc.sale_id ? String(rc.sale_id) : null,
+              debtPaymentId: String(rc.debt_payment_id),
+              snapshotPayload: (rc.snapshot_payload ?? {}) as Record<string, unknown>,
+              issuedBy: String(rc.issued_by),
+              issuedAt: toIso(rc.issued_at),
+            });
+          }
+        }
+        return res.rows.map((r) => {
+          const pid = String(r.id);
+          return {
+            id: pid,
+            businessId: String(r.business_id),
+            customerId: String(r.customer_id),
+            amount: String(r.amount),
+            method: String(r.payment_method) as CustomerDebtPaymentRecord['method'],
+            referenceNote: r.reference_note ? String(r.reference_note) : null,
+            status: String(r.status) as CustomerDebtPaymentRecord['status'],
+            reversalReason: r.reversal_reason ? String(r.reversal_reason) : null,
+            reversedBy: r.reversed_by ? String(r.reversed_by) : null,
+            reversedAt: toIsoOrNull(r.reversed_at),
+            collectedBy: String(r.collected_by),
+            paidAt: toIso(r.paid_at),
+            allocations: allocByPayment.get(pid) ?? [],
+            receipt: receiptByPayment.get(pid) ?? null,
+          };
+        });
       },
 
       async listBusinessDebtPayments(businessId, opts) {
@@ -1356,6 +1427,225 @@ export class PgCommerceRepository implements CommerceRepository {
         };
       },
 
+      async insertDebtAdjustment(record) {
+        await client.query(
+          `INSERT INTO public.customer_debt_adjustments (
+             id, business_id, customer_id, adjustment_type, amount, reason, reference_note, status, authorized_by, applied_at
+           )
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+          [
+            record.id,
+            record.businessId,
+            record.customerId,
+            record.adjustmentType,
+            record.amount,
+            record.reason,
+            record.referenceNote,
+            record.status,
+            record.authorizedBy,
+            record.appliedAt,
+          ],
+        );
+        for (const alloc of record.allocations) {
+          await client.query(
+            `INSERT INTO public.customer_debt_adjustment_allocations (
+               id, business_id, adjustment_id, sale_id, allocated_amount
+             )
+             VALUES ($1,$2,$3,$4,$5)`,
+            [alloc.id, alloc.businessId, alloc.adjustmentId, alloc.saleId, alloc.allocatedAmount],
+          );
+        }
+        return record;
+      },
+
+      async getDebtAdjustmentById(businessId, customerId, adjustmentId) {
+        const res = await client.query(
+          `SELECT * FROM public.customer_debt_adjustments
+            WHERE business_id = $1 AND customer_id = $2 AND id = $3 LIMIT 1`,
+          [businessId, customerId, adjustmentId],
+        );
+        const r = res.rows[0];
+        if (!r) return null;
+        const allocs = await client.query(
+          `SELECT * FROM public.customer_debt_adjustment_allocations
+            WHERE business_id = $1 AND adjustment_id = $2`,
+          [businessId, adjustmentId],
+        );
+        return {
+          id: String(r.id),
+          businessId: String(r.business_id),
+          customerId: String(r.customer_id),
+          adjustmentType: String(r.adjustment_type) as CustomerDebtAdjustmentRecord['adjustmentType'],
+          amount: String(r.amount),
+          reason: String(r.reason),
+          referenceNote: r.reference_note ? String(r.reference_note) : null,
+          status: String(r.status) as CustomerDebtAdjustmentRecord['status'],
+          reversalReason: r.reversal_reason ? String(r.reversal_reason) : null,
+          reversedBy: r.reversed_by ? String(r.reversed_by) : null,
+          reversedAt: toIsoOrNull(r.reversed_at),
+          authorizedBy: String(r.authorized_by),
+          appliedAt: toIso(r.applied_at),
+          allocations: allocs.rows.map((a) => ({
+            id: String(a.id),
+            businessId: String(a.business_id),
+            adjustmentId: String(a.adjustment_id),
+            saleId: String(a.sale_id),
+            allocatedAmount: String(a.allocated_amount),
+            createdAt: toIso(a.created_at),
+          })),
+        };
+      },
+
+      async listDebtAdjustmentsForCustomer(businessId, customerId) {
+        const res = await client.query(
+          `SELECT * FROM public.customer_debt_adjustments
+            WHERE business_id = $1 AND customer_id = $2
+            ORDER BY applied_at DESC`,
+          [businessId, customerId],
+        );
+        if (res.rows.length === 0) return [];
+        const ids = res.rows.map((r) => String(r.id));
+        const allocRes = await client.query(
+          `SELECT * FROM public.customer_debt_adjustment_allocations
+            WHERE business_id = $1 AND adjustment_id = ANY($2::uuid[])`,
+          [businessId, ids],
+        );
+        const allocMap = new Map<string, CustomerDebtAdjustmentRecord['allocations']>();
+        for (const a of allocRes.rows) {
+          const aid = String(a.adjustment_id);
+          const list = allocMap.get(aid) ?? [];
+          list.push({
+            id: String(a.id),
+            businessId: String(a.business_id),
+            adjustmentId: aid,
+            saleId: String(a.sale_id),
+            allocatedAmount: String(a.allocated_amount),
+            createdAt: toIso(a.created_at),
+          });
+          allocMap.set(aid, list);
+        }
+        return res.rows.map((r) => {
+          const aid = String(r.id);
+          return {
+            id: aid,
+            businessId: String(r.business_id),
+            customerId: String(r.customer_id),
+            adjustmentType: String(r.adjustment_type) as CustomerDebtAdjustmentRecord['adjustmentType'],
+            amount: String(r.amount),
+            reason: String(r.reason),
+            referenceNote: r.reference_note ? String(r.reference_note) : null,
+            status: String(r.status) as CustomerDebtAdjustmentRecord['status'],
+            reversalReason: r.reversal_reason ? String(r.reversal_reason) : null,
+            reversedBy: r.reversed_by ? String(r.reversed_by) : null,
+            reversedAt: toIsoOrNull(r.reversed_at),
+            authorizedBy: String(r.authorized_by),
+            appliedAt: toIso(r.applied_at),
+            allocations: allocMap.get(aid) ?? [],
+          };
+        });
+      },
+
+      async listBusinessDebtAdjustments(businessId, opts) {
+        const res = await client.query(
+          `SELECT * FROM public.customer_debt_adjustments
+            WHERE business_id = $1
+              AND ($2::text IS NULL OR status = $2)
+              AND ($3::timestamptz IS NULL OR applied_at >= $3)
+              AND ($4::timestamptz IS NULL OR applied_at <= $4)
+            ORDER BY applied_at DESC`,
+          [businessId, opts.status ?? null, opts.from ?? null, opts.to ?? null],
+        );
+        return res.rows.map((r) => ({
+          id: String(r.id),
+          businessId: String(r.business_id),
+          customerId: String(r.customer_id),
+          adjustmentType: String(r.adjustment_type) as CustomerDebtAdjustmentRecord['adjustmentType'],
+          amount: String(r.amount),
+          reason: String(r.reason),
+          referenceNote: r.reference_note ? String(r.reference_note) : null,
+          status: String(r.status) as CustomerDebtAdjustmentRecord['status'],
+          reversalReason: r.reversal_reason ? String(r.reversal_reason) : null,
+          reversedBy: r.reversed_by ? String(r.reversed_by) : null,
+          reversedAt: toIsoOrNull(r.reversed_at),
+          authorizedBy: String(r.authorized_by),
+          appliedAt: toIso(r.applied_at),
+          allocations: [],
+        }));
+      },
+
+      async markDebtAdjustmentReversed(businessId, adjustmentId, patch) {
+        const res = await client.query(
+          `UPDATE public.customer_debt_adjustments
+              SET status = 'reversed', reversal_reason = $3, reversed_by = $4, reversed_at = $5
+            WHERE business_id = $1 AND id = $2
+            RETURNING *`,
+          [businessId, adjustmentId, patch.reversalReason, patch.reversedBy, patch.reversedAt],
+        );
+        const r = res.rows[0];
+        if (!r) return null;
+        return {
+          id: String(r.id),
+          businessId: String(r.business_id),
+          customerId: String(r.customer_id),
+          adjustmentType: String(r.adjustment_type) as CustomerDebtAdjustmentRecord['adjustmentType'],
+          amount: String(r.amount),
+          reason: String(r.reason),
+          referenceNote: r.reference_note ? String(r.reference_note) : null,
+          status: 'reversed',
+          reversalReason: patch.reversalReason,
+          reversedBy: patch.reversedBy,
+          reversedAt: patch.reversedAt,
+          authorizedBy: String(r.authorized_by),
+          appliedAt: toIso(r.applied_at),
+          allocations: [],
+        };
+      },
+
+      async insertCustomerReminder(record) {
+        await client.query(
+          `INSERT INTO public.customer_reminders (
+             id, business_id, customer_id, channel, recipient_contact, outstanding_snapshot, open_invoice_count, message_text, due_note, sent_by, sent_at
+           )
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+          [
+            record.id,
+            record.businessId,
+            record.customerId,
+            record.channel,
+            record.recipientContact,
+            record.outstandingSnapshot,
+            record.openInvoiceCount,
+            record.messageText,
+            record.dueNote,
+            record.sentBy,
+            record.sentAt,
+          ],
+        );
+        return record;
+      },
+
+      async listCustomerReminders(businessId, customerId) {
+        const res = await client.query(
+          `SELECT * FROM public.customer_reminders
+            WHERE business_id = $1 AND customer_id = $2
+            ORDER BY sent_at DESC`,
+          [businessId, customerId],
+        );
+        return res.rows.map((r) => ({
+          id: String(r.id),
+          businessId: String(r.business_id),
+          customerId: String(r.customer_id),
+          channel: String(r.channel) as CustomerReminderRecord['channel'],
+          recipientContact: r.recipient_contact ? String(r.recipient_contact) : null,
+          outstandingSnapshot: String(r.outstanding_snapshot),
+          openInvoiceCount: Number(r.open_invoice_count),
+          messageText: String(r.message_text),
+          dueNote: r.due_note ? String(r.due_note) : null,
+          sentBy: String(r.sent_by),
+          sentAt: toIso(r.sent_at),
+        }));
+      },
+
       async listExpenseCategories(businessId): Promise<ExpenseCategoryRecord[]> {
         const res = await client.query(
           `SELECT * FROM public.expense_categories WHERE business_id = $1 ORDER BY name ASC`,
@@ -1411,57 +1701,109 @@ export class PgCommerceRepository implements CommerceRepository {
       },
 
       async listExpenses(businessId, opts) {
+        const fromDate = opts.from ? opts.from.slice(0, 10) : null;
+        const toDate = opts.to ? opts.to.slice(0, 10) : null;
+        const searchPattern = opts.search?.trim() ? `%${opts.search.trim()}%` : null;
         const res = await client.query(
-          `SELECT *, COUNT(*) OVER() AS total_count
-             FROM public.expenses
-            WHERE business_id = $1
-              AND ($2::uuid IS NULL OR category_id = $2)
-              AND ($3::text IS NULL OR status = $3)
-              AND ($4::text IS NULL OR payment_method = $4)
-              AND ($5::timestamptz IS NULL OR created_at >= $5)
-              AND ($6::timestamptz IS NULL OR created_at <= $6)
-            ORDER BY created_at DESC
-            LIMIT $7 OFFSET $8`,
+          `SELECT e.*,
+                  a.file_name AS att_file_name,
+                  a.mime_type AS att_mime_type,
+                  a.byte_size AS att_byte_size,
+                  a.sha256_checksum AS att_sha256,
+                  a.uploaded_by_user_id AS att_uploaded_by,
+                  a.created_at AS att_created_at,
+                  COUNT(*) OVER() AS total_count
+             FROM public.expenses e
+             LEFT JOIN public.attachments a
+               ON a.id = e.attachment_id AND a.business_id = e.business_id AND a.archived_at IS NULL
+            WHERE e.business_id = $1
+              AND ($2::uuid IS NULL OR e.category_id = $2)
+              AND ($3::text IS NULL OR e.status = $3)
+              AND ($4::text IS NULL OR e.payment_method = $4)
+              AND ($5::text IS NULL OR LEFT(e.incurred_on::text, 10) >= $5)
+              AND ($6::text IS NULL OR LEFT(e.incurred_on::text, 10) <= $6)
+              AND ($7::text IS NULL OR e.description ILIKE $7 OR COALESCE(e.reversal_reason, '') ILIKE $7)
+            ORDER BY e.incurred_on DESC, e.created_at DESC
+            LIMIT $8 OFFSET $9`,
           [
             businessId,
             opts.categoryId ?? null,
             opts.status ?? null,
             opts.paymentMethod ?? null,
-            opts.from ?? null,
-            opts.to ?? null,
+            fromDate,
+            toDate,
+            searchPattern,
             opts.limit,
             opts.offset,
           ],
         );
         return {
           total: res.rows[0] ? Number(res.rows[0].total_count) : 0,
-          items: res.rows.map((r) => ({
-            id: String(r.id),
-            businessId: String(r.business_id),
-            locationId: String(r.location_id),
-            categoryId: String(r.category_id),
-            amount: String(r.amount),
-            paymentMethod: String(r.payment_method) as ExpenseRecord['paymentMethod'],
-            description: String(r.description),
-            incurredOn: String(r.incurred_on),
-            attachmentId: r.attachment_id ? String(r.attachment_id) : null,
-            status: String(r.status) as ExpenseRecord['status'],
-            reversalReason: r.reversal_reason ? String(r.reversal_reason) : null,
-            reversedBy: r.reversed_by ? String(r.reversed_by) : null,
-            reversedAt: toIsoOrNull(r.reversed_at),
-            recordedBy: String(r.recorded_by),
-            createdAt: toIso(r.created_at),
-          })),
+          items: res.rows.map((r) => {
+            const attachment: ExpenseAttachmentSummary | null =
+              r.attachment_id && r.att_file_name
+                ? {
+                    id: String(r.attachment_id),
+                    fileName: String(r.att_file_name),
+                    mimeType: String(r.att_mime_type) as ExpenseAttachmentSummary['mimeType'],
+                    byteSize: Number(r.att_byte_size),
+                    sha256Checksum: String(r.att_sha256),
+                    uploadedBy: String(r.att_uploaded_by),
+                    createdAt: toIso(r.att_created_at),
+                  }
+                : null;
+            return {
+              id: String(r.id),
+              businessId: String(r.business_id),
+              locationId: String(r.location_id),
+              categoryId: String(r.category_id),
+              amount: String(r.amount),
+              paymentMethod: String(r.payment_method) as ExpenseRecord['paymentMethod'],
+              description: String(r.description),
+              incurredOn: String(r.incurred_on).slice(0, 10),
+              attachmentId: r.attachment_id ? String(r.attachment_id) : null,
+              attachment,
+              status: String(r.status) as ExpenseRecord['status'],
+              reversalReason: r.reversal_reason ? String(r.reversal_reason) : null,
+              reversedBy: r.reversed_by ? String(r.reversed_by) : null,
+              reversedAt: toIsoOrNull(r.reversed_at),
+              recordedBy: String(r.recorded_by),
+              createdAt: toIso(r.created_at),
+            };
+          }),
         };
       },
 
       async getExpenseById(businessId, expenseId) {
         const res = await client.query(
-          `SELECT * FROM public.expenses WHERE business_id = $1 AND id = $2 LIMIT 1`,
+          `SELECT e.*,
+                  a.file_name AS att_file_name,
+                  a.mime_type AS att_mime_type,
+                  a.byte_size AS att_byte_size,
+                  a.sha256_checksum AS att_sha256,
+                  a.uploaded_by_user_id AS att_uploaded_by,
+                  a.created_at AS att_created_at
+             FROM public.expenses e
+             LEFT JOIN public.attachments a
+               ON a.id = e.attachment_id AND a.business_id = e.business_id AND a.archived_at IS NULL
+            WHERE e.business_id = $1 AND e.id = $2
+            LIMIT 1`,
           [businessId, expenseId],
         );
         const r = res.rows[0];
         if (!r) return null;
+        const attachment: ExpenseAttachmentSummary | null =
+          r.attachment_id && r.att_file_name
+            ? {
+                id: String(r.attachment_id),
+                fileName: String(r.att_file_name),
+                mimeType: String(r.att_mime_type) as ExpenseAttachmentSummary['mimeType'],
+                byteSize: Number(r.att_byte_size),
+                sha256Checksum: String(r.att_sha256),
+                uploadedBy: String(r.att_uploaded_by),
+                createdAt: toIso(r.att_created_at),
+              }
+            : null;
         return {
           id: String(r.id),
           businessId: String(r.business_id),
@@ -1470,8 +1812,9 @@ export class PgCommerceRepository implements CommerceRepository {
           amount: String(r.amount),
           paymentMethod: String(r.payment_method) as ExpenseRecord['paymentMethod'],
           description: String(r.description),
-          incurredOn: String(r.incurred_on),
+          incurredOn: String(r.incurred_on).slice(0, 10),
           attachmentId: r.attachment_id ? String(r.attachment_id) : null,
+          attachment,
           status: String(r.status) as ExpenseRecord['status'],
           reversalReason: r.reversal_reason ? String(r.reversal_reason) : null,
           reversedBy: r.reversed_by ? String(r.reversed_by) : null,
@@ -1523,15 +1866,77 @@ export class PgCommerceRepository implements CommerceRepository {
           amount: String(r.amount),
           paymentMethod: String(r.payment_method) as ExpenseRecord['paymentMethod'],
           description: String(r.description),
-          incurredOn: String(r.incurred_on),
+          incurredOn: String(r.incurred_on).slice(0, 10),
           attachmentId: r.attachment_id ? String(r.attachment_id) : null,
           status: 'reversed',
           reversalReason: patch.reversalReason,
           reversedBy: patch.reversedBy,
           reversedAt: patch.reversedAt,
+          correctedByExpenseId: patch.correctedByExpenseId ?? null,
           recordedBy: String(r.recorded_by),
           createdAt: toIso(r.created_at),
         };
+      },
+
+      async insertExpenseAttachment(record): Promise<ExpenseAttachmentRecord> {
+        await client.query(
+          `INSERT INTO public.attachments (
+             id, business_id, entity_type, entity_id, storage_bucket, storage_path,
+             file_name, mime_type, byte_size, sha256_checksum, uploaded_by_user_id
+           )
+           VALUES ($1,$2,'expense',$3,$4,$5,$6,$7,$8,$9,$10)`,
+          [
+            record.id,
+            record.businessId,
+            record.expenseId ?? record.id,
+            record.storageBucket,
+            record.storagePath,
+            record.fileName,
+            record.mimeType,
+            record.byteSize,
+            record.sha256Checksum,
+            record.uploadedBy,
+          ],
+        );
+        return record;
+      },
+
+      async getExpenseAttachmentById(
+        businessId: string,
+        attachmentId: string,
+      ): Promise<ExpenseAttachmentRecord | null> {
+        const res = await client.query(
+          `SELECT *
+             FROM public.attachments
+            WHERE business_id = $1 AND id = $2 AND entity_type = 'expense' AND archived_at IS NULL
+            LIMIT 1`,
+          [businessId, attachmentId],
+        );
+        const r = res.rows[0];
+        if (!r) return null;
+        return {
+          id: String(r.id),
+          businessId: String(r.business_id),
+          expenseId: r.entity_id ? String(r.entity_id) : null,
+          storageBucket: String(r.storage_bucket),
+          storagePath: String(r.storage_path),
+          fileName: String(r.file_name),
+          mimeType: String(r.mime_type) as ExpenseAttachmentRecord['mimeType'],
+          byteSize: Number(r.byte_size),
+          sha256Checksum: String(r.sha256_checksum),
+          contentBase64: '',
+          uploadedBy: String(r.uploaded_by_user_id),
+          createdAt: toIso(r.created_at),
+        };
+      },
+
+      async linkExpenseAttachment(businessId: string, attachmentId: string, expenseId: string) {
+        await client.query(
+          `UPDATE public.attachments
+              SET entity_id = $3
+            WHERE business_id = $1 AND id = $2 AND entity_type = 'expense'`,
+          [businessId, attachmentId, expenseId],
+        );
       },
 
       async listSubscriptionPlans(): Promise<SubscriptionPlanCatalogItem[]> {
@@ -2001,6 +2406,36 @@ export class PgCommerceRepository implements CommerceRepository {
           metadata: event.metadata ?? {},
           createdAt: new Date().toISOString(),
         };
+      },
+
+      async listEntityAuditLogs(
+        businessId: string,
+        entityType: string,
+        entityIds: string[],
+      ): Promise<AuditLogRecord[]> {
+        if (entityIds.length === 0) return [];
+        const res = await client.query(
+          `SELECT *
+             FROM public.audit_logs
+            WHERE business_id = $1
+              AND entity_type = $2
+              AND entity_id = ANY($3::uuid[])
+            ORDER BY created_at ASC`,
+          [businessId, entityType, entityIds],
+        );
+        return res.rows.map((r) => ({
+          id: String(r.id),
+          businessId: String(r.business_id),
+          actorUserId: r.actor_user_id ? String(r.actor_user_id) : null,
+          actorRole: r.actor_role
+            ? (String(r.actor_role) as AuditLogRecord['actorRole'])
+            : null,
+          action: String(r.action),
+          entityType: String(r.entity_type),
+          entityId: r.entity_id ? String(r.entity_id) : null,
+          metadata: (r.metadata ?? {}) as Record<string, unknown>,
+          createdAt: toIso(r.created_at),
+        }));
       },
     };
   }

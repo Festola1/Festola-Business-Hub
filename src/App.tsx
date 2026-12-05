@@ -13,7 +13,12 @@ import { PageSkeleton, PermissionDeniedState } from './components/ui/Feedback';
 import { ToastProvider } from './components/ui/ToastProvider';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { FirebaseProvider } from './contexts/FirebaseContext';
-import { canRoleAccess, type ClientPermission } from './lib/permissions';
+import { OfflineSyncProvider } from './contexts/OfflineSyncContext';
+import {
+  canMembershipAccess,
+  canMembershipAccessAny,
+  type ClientPermission,
+} from './lib/permissions';
 import LandingPage from './pages/LandingPage';
 
 const FeaturesPage = lazy(() => import('./pages/public/FeaturesPage'));
@@ -108,18 +113,27 @@ function RequireActiveBusiness({ children }: { children: ReactNode }) {
 
 function RequireClientPermission({
   permission,
+  anyPermissions,
   children,
 }: {
-  permission: ClientPermission;
+  permission?: ClientPermission;
+  anyPermissions?: ClientPermission[];
   children: ReactNode;
 }) {
   const { activeMembership } = useAuth();
-  if (!activeMembership || !canRoleAccess(activeMembership.role, permission)) {
+  const allowed = activeMembership
+    ? anyPermissions && anyPermissions.length > 0
+      ? canMembershipAccessAny(activeMembership, anyPermissions)
+      : permission
+        ? canMembershipAccess(activeMembership, permission)
+        : true
+    : false;
+  if (!allowed) {
     return (
       <PermissionDeniedState
         title="You do not have permission to open this screen"
-        description="This module is restricted based on your workspace role. Contact your business owner if you need elevated permissions."
-        requiredRoleHint="Owner or authorized Manager role"
+        description="This module is restricted based on your assigned business role and permissions. Contact your business owner if you need access."
+        requiredRoleHint="Authorized business role required"
         action={
           <Link
             to="/app/dashboard"
@@ -197,13 +211,34 @@ export function AppRoutes() {
         >
           <Route index element={<Navigate to="dashboard" replace />} />
           <Route path="dashboard" element={<DashboardPage />} />
-          <Route path="pos" element={<PosPage />} />
-          <Route path="sales" element={<SalesPage />} />
-          <Route path="products" element={<ProductsPage />} />
+          <Route
+            path="pos"
+            element={
+              <RequireClientPermission permission="pos.sell">
+                <PosPage />
+              </RequireClientPermission>
+            }
+          />
+          <Route
+            path="sales"
+            element={
+              <RequireClientPermission permission="receipts.view">
+                <SalesPage />
+              </RequireClientPermission>
+            }
+          />
+          <Route
+            path="products"
+            element={
+              <RequireClientPermission permission="products.view_selling">
+                <ProductsPage />
+              </RequireClientPermission>
+            }
+          />
           <Route
             path="inventory"
             element={
-              <RequireClientPermission permission="inventory.receive_and_adjust">
+              <RequireClientPermission permission="inventory.view">
                 <InventoryPage />
               </RequireClientPermission>
             }
@@ -216,7 +251,14 @@ export function AppRoutes() {
               </RequireClientPermission>
             }
           />
-          <Route path="customers" element={<CustomersPage />} />
+          <Route
+            path="customers"
+            element={
+              <RequireClientPermission permission="customers.view">
+                <CustomersPage />
+              </RequireClientPermission>
+            }
+          />
           <Route
             path="suppliers"
             element={
@@ -236,7 +278,7 @@ export function AppRoutes() {
           <Route
             path="expenses"
             element={
-              <RequireClientPermission permission="expenses.manage">
+              <RequireClientPermission permission="expenses.view">
                 <ExpensesPage />
               </RequireClientPermission>
             }
@@ -244,12 +286,29 @@ export function AppRoutes() {
           <Route
             path="reports"
             element={
-              <RequireClientPermission permission="reports.view_basic">
+              <RequireClientPermission
+                anyPermissions={['reports.view_basic', 'reports.view_inventory']}
+              >
                 <ReportsPage />
               </RequireClientPermission>
             }
           />
-          <Route path="sync" element={<SyncPage />} />
+          <Route
+            path="sync"
+            element={
+              <RequireClientPermission
+                anyPermissions={[
+                  'pos.sell',
+                  'expenses.create',
+                  'debts.collect',
+                  'inventory.receive_and_adjust',
+                  'sync_conflicts.resolve',
+                ]}
+              >
+                <SyncPage />
+              </RequireClientPermission>
+            }
+          />
           <Route
             path="staff"
             element={
@@ -258,7 +317,14 @@ export function AppRoutes() {
               </RequireClientPermission>
             }
           />
-          <Route path="devices" element={<DevicesPage />} />
+          <Route
+            path="devices"
+            element={
+              <RequireClientPermission anyPermissions={['devices.view', 'devices.register']}>
+                <DevicesPage />
+              </RequireClientPermission>
+            }
+          />
           <Route
             path="subscription"
             element={
@@ -304,7 +370,9 @@ export default function App() {
         <FirebaseProvider>
           <AuthProvider>
             <ToastProvider>
-              <AppRoutes />
+              <OfflineSyncProvider>
+                <AppRoutes />
+              </OfflineSyncProvider>
             </ToastProvider>
           </AuthProvider>
         </FirebaseProvider>

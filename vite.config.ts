@@ -68,9 +68,10 @@ export default defineConfig(() => {
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-          // Never intercept or cache authenticated /api/v1/* calls in the Service Worker;
-          // offline business data is managed strictly in tenant-scoped IndexedDB (Stage P-05).
-          navigateFallbackDenylist: [/^\/api\//],
+          // Never intercept or cache authenticated /api/v1/* calls or platform auth/iframe
+          // probe routes in the Service Worker; offline business data is managed strictly in
+          // tenant-scoped IndexedDB (Stage P-05).
+          navigateFallbackDenylist: [/^\/api\//, /^\/__/, /^\/_aistudio/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

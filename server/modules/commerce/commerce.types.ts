@@ -3,6 +3,7 @@ import { BasePaginationQuerySchema } from '../../lib/http.ts';
 import type {
   AuditLogRecord,
   BusinessLocationRecord,
+  BusinessRole,
   BusinessSubscriptionRecord,
   SubscriptionStatus,
   TaxMode,
@@ -30,6 +31,7 @@ export interface ProductRecord {
   barcode: string | null;
   name: string;
   unit: string;
+  imageUrl: string | null;
   sellingPrice: string; // NUMERIC(18, 2)
   costPrice: string; // NUMERIC(18, 2) - redacted for cashier
   weightedAvgCost: string; // NUMERIC(18, 2) - redacted for cashier
@@ -51,6 +53,7 @@ export interface CashierProductView {
   barcode: string | null;
   name: string;
   unit: string;
+  imageUrl: string | null;
   sellingPrice: string;
   onHand: string;
   reorderLevel: string;
@@ -108,6 +111,58 @@ export interface RestockBatchRecord {
   receivedBy: string;
   receivedAt: string;
   items: RestockBatchItemRecord[];
+}
+
+export interface StockCountLineResult {
+  productId: string;
+  productName: string;
+  sku: string | null;
+  systemQuantity: string;
+  countedQuantity: string;
+  varianceQuantity: string;
+  unitCostSnapshot: string;
+  varianceValue: string;
+  movementId: string | null;
+  movementType: 'adjustment_in' | 'adjustment_out' | null;
+}
+
+export interface StockCountResult {
+  countId: string;
+  reason: string;
+  countedBy: string;
+  countedAt: string;
+  totalItemsCounted: number;
+  adjustedItemCount: number;
+  netVarianceValue: string;
+  items: StockCountLineResult[];
+}
+
+export interface InventoryReconciliationItem {
+  productId: string;
+  name: string;
+  sku: string | null;
+  unit: string;
+  isActive: boolean;
+  onHand: string;
+  ledgerSum: string;
+  discrepancy: string;
+  isReconciled: boolean;
+  reorderLevel: string;
+  isLowStock: boolean;
+  weightedAvgCost: string;
+  valuationValue: string;
+}
+
+export interface InventoryReconciliationReport {
+  reconciled: boolean;
+  checkedAt: string;
+  totalProducts: number;
+  activeProducts: number;
+  reconciledProducts: number;
+  discrepancyCount: number;
+  lowStockCount: number;
+  totalValuation: string;
+  items: InventoryReconciliationItem[];
 }
 
 export type TenderMethod = 'cash' | 'transfer' | 'pos_card' | 'credit';
@@ -270,6 +325,120 @@ export interface BusinessDebtPaymentListItem extends CustomerDebtPaymentRecord {
   customerName: string;
 }
 
+export type CustomerDebtAdjustmentType =
+  | 'credit_note'
+  | 'write_off'
+  | 'goodwill_credit'
+  | 'dispute_adjustment';
+
+export interface DebtAdjustmentAllocationRecord {
+  id: string;
+  businessId: string;
+  adjustmentId: string;
+  saleId: string;
+  allocatedAmount: string;
+  createdAt: string;
+}
+
+export interface CustomerDebtAdjustmentRecord {
+  id: string;
+  businessId: string;
+  customerId: string;
+  adjustmentType: CustomerDebtAdjustmentType;
+  amount: string;
+  reason: string;
+  referenceNote: string | null;
+  status: 'posted' | 'reversed';
+  reversalReason: string | null;
+  reversedBy: string | null;
+  reversedAt: string | null;
+  authorizedBy: string;
+  appliedAt: string;
+  allocations: DebtAdjustmentAllocationRecord[];
+}
+
+export type CustomerReminderChannel = 'whatsapp' | 'sms' | 'email' | 'in_app';
+
+export interface CustomerReminderRecord {
+  id: string;
+  businessId: string;
+  customerId: string;
+  channel: CustomerReminderChannel;
+  recipientContact: string | null;
+  outstandingSnapshot: string;
+  openInvoiceCount: number;
+  messageText: string;
+  dueNote: string | null;
+  sentBy: string;
+  sentAt: string;
+}
+
+export type CustomerStatementEntryType =
+  | 'credit_sale'
+  | 'cash_sale'
+  | 'sale_return_credit_reduction'
+  | 'debt_payment'
+  | 'debt_payment_reversal'
+  | 'debt_adjustment'
+  | 'debt_adjustment_reversal';
+
+export interface CustomerStatementAllocationRef {
+  saleId: string;
+  saleNumber: string;
+  allocatedAmount: string;
+}
+
+export interface CustomerStatementEntry {
+  id: string;
+  entryType: CustomerStatementEntryType;
+  occurredAt: string;
+  referenceNumber: string;
+  description: string;
+  debit: string;
+  credit: string;
+  runningBalance: string;
+  affectsDebt: boolean;
+  saleTotalAmount?: string;
+  method?: string;
+  status?: string;
+  allocations?: CustomerStatementAllocationRef[];
+}
+
+export interface CustomerLedgerReconciliation {
+  totalCreditSales: string;
+  totalReturnDebtReductions: string;
+  totalPostedRepayments: string;
+  totalApprovedCredits: string;
+  computedLedgerBalance: string;
+  recordedCustomerBalance: string;
+  sumOpenInvoices: string;
+  isReconciled: boolean;
+}
+
+export interface CustomerStatementReport {
+  businessName: string;
+  currencyCode: string;
+  generatedAt: string;
+  from: string | null;
+  to: string | null;
+  customer: CustomerRecord;
+  openingBalance: string;
+  closingBalance: string;
+  totalDebitsInPeriod: string;
+  totalCreditsInPeriod: string;
+  reconciliation: CustomerLedgerReconciliation;
+  openCreditSales: Array<{
+    saleId: string;
+    saleNumber: string;
+    soldAt: string;
+    totalAmount: string;
+    creditAmount: string;
+    creditRemaining: string;
+    paymentStatus: SalePaymentStatus;
+  }>;
+  entries: CustomerStatementEntry[];
+}
+
 export interface SalesByCategoryRow {
   categoryId: string | null;
   categoryName: string;
@@ -288,6 +457,24 @@ export interface ExpenseCategoryRecord {
   createdAt: string;
 }
 
+export interface ExpenseAttachmentSummary {
+  id: string;
+  fileName: string;
+  mimeType: 'application/pdf' | 'image/jpeg' | 'image/png';
+  byteSize: number;
+  sha256Checksum: string;
+  uploadedBy: string;
+  createdAt: string;
+}
+
+export interface ExpenseAttachmentRecord extends ExpenseAttachmentSummary {
+  businessId: string;
+  expenseId: string | null;
+  storageBucket: string;
+  storagePath: string;
+  contentBase64: string;
+}
+
 export interface ExpenseRecord {
   id: string;
   businessId: string;
@@ -298,10 +485,13 @@ export interface ExpenseRecord {
   description: string;
   incurredOn: string;
   attachmentId: string | null;
+  attachment?: ExpenseAttachmentSummary | null;
   status: 'posted' | 'reversed';
   reversalReason: string | null;
   reversedBy: string | null;
   reversedAt: string | null;
+  correctedFromExpenseId?: string | null;
+  correctedByExpenseId?: string | null;
   recordedBy: string;
   createdAt: string;
 }
@@ -471,6 +661,47 @@ export const ProductListQuerySchema = BasePaginationQuerySchema.extend({
     .optional(),
 });
 
+function isSafeApprovedImageUrl(raw: string): boolean {
+  if (raw.length > 500) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  const host = parsed.hostname.toLowerCase();
+  if (
+    !host ||
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '[::1]' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export const ApprovedImageUrlSchema = z
+  .string()
+  .trim()
+  .max(500, 'Image URL must be 500 characters or fewer.')
+  .transform((v) => (v === '' ? null : v))
+  .nullable()
+  .refine(
+    (v) => v === null || isSafeApprovedImageUrl(v),
+    'Product image must be a valid public HTTPS URL (no javascript:, data:, or private network hosts).',
+  );
+
 export const CreateProductSchema = z
   .object({
     categoryId: z.string().uuid().nullable().optional(),
@@ -478,6 +709,7 @@ export const CreateProductSchema = z
     barcode: z.string().trim().min(1).max(64).nullable().optional(),
     name: z.string().trim().min(2).max(140),
     unit: z.string().trim().min(1).max(24).default('pcs'),
+    imageUrl: ApprovedImageUrlSchema.optional(),
     sellingPrice: PositiveMoneyInput,
     costPrice: MoneyInput.default('0.00'),
     openingStock: DecimalStringOrNumber.default('0.000'),
@@ -493,6 +725,7 @@ export const UpdateProductSchema = z
     barcode: z.string().trim().min(1).max(64).nullable().optional(),
     name: z.string().trim().min(2).max(140).optional(),
     unit: z.string().trim().min(1).max(24).optional(),
+    imageUrl: ApprovedImageUrlSchema.optional(),
     sellingPrice: PositiveMoneyInput.optional(),
     reorderLevel: DecimalStringOrNumber.optional(),
     isTaxExempt: z.boolean().optional(),
@@ -522,6 +755,23 @@ export const CreateStockAdjustmentSchema = z
     direction: z.enum(['in', 'out']),
     quantity: PositiveQtyInput,
     reason: z.string().trim().min(3).max(240),
+  })
+  .strict();
+
+export const CreateStockCountSchema = z
+  .object({
+    reason: z.string().trim().min(3).max(240),
+    items: z
+      .array(
+        z
+          .object({
+            productId: z.string().uuid(),
+            countedQuantity: DecimalStringOrNumber,
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(100),
   })
   .strict();
 
@@ -680,6 +930,47 @@ export const DebtPaymentListQuerySchema = BasePaginationQuerySchema.extend({
   status: z.enum(['posted', 'reversed']).optional(),
 });
 
+export const CreateCustomerDebtAdjustmentSchema = z
+  .object({
+    adjustmentType: z.enum([
+      'credit_note',
+      'write_off',
+      'goodwill_credit',
+      'dispute_adjustment',
+    ]),
+    amount: PositiveMoneyInput,
+    reason: z.string().trim().min(5).max(300),
+    referenceNote: z.string().trim().max(120).nullable().optional(),
+    saleIds: z.array(z.string().uuid()).max(50).optional(),
+  })
+  .strict();
+
+export const CreateCustomerReminderSchema = z
+  .object({
+    channel: z.enum(['whatsapp', 'sms', 'email', 'in_app']).default('whatsapp'),
+    dueNote: z.string().trim().max(200).nullable().optional(),
+  })
+  .strict();
+
+export const CustomerStatementQuerySchema = z.object({
+  from: z
+    .string()
+    .trim()
+    .refine(
+      (v) => /^\d{4}-\d{2}-\d{2}$/.test(v) || !Number.isNaN(Date.parse(v)),
+      'from must be a valid YYYY-MM-DD date or ISO timestamp.',
+    )
+    .optional(),
+  to: z
+    .string()
+    .trim()
+    .refine(
+      (v) => /^\d{4}-\d{2}-\d{2}$/.test(v) || !Number.isNaN(Date.parse(v)),
+      'to must be a valid YYYY-MM-DD date or ISO timestamp.',
+    )
+    .optional(),
+});
+
 // Expenses
 export const CreateExpenseCategorySchema = z
   .object({
@@ -687,10 +978,29 @@ export const CreateExpenseCategorySchema = z
   })
   .strict();
 
-export const ExpenseListQuerySchema = BasePaginationQuerySchema.extend({
+export const ExpenseListQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(25),
+  offset: z.coerce.number().int().min(0).default(0),
+  search: z.string().trim().max(120).optional(),
   categoryId: z.string().uuid().optional(),
   status: z.enum(['posted', 'reversed']).optional(),
   paymentMethod: z.enum(['cash', 'transfer', 'pos_card']).optional(),
+  from: z
+    .string()
+    .trim()
+    .refine(
+      (v) => /^\d{4}-\d{2}-\d{2}$/.test(v) || !Number.isNaN(Date.parse(v)),
+      'from must be a valid YYYY-MM-DD date or ISO timestamp.',
+    )
+    .optional(),
+  to: z
+    .string()
+    .trim()
+    .refine(
+      (v) => /^\d{4}-\d{2}-\d{2}$/.test(v) || !Number.isNaN(Date.parse(v)),
+      'to must be a valid YYYY-MM-DD date or ISO timestamp.',
+    )
+    .optional(),
 });
 
 export const CreateExpenseSchema = z
@@ -704,17 +1014,46 @@ export const CreateExpenseSchema = z
   })
   .strict();
 
+export const CorrectExpenseSchema = z
+  .object({
+    categoryId: z.string().uuid(),
+    amount: PositiveMoneyInput,
+    paymentMethod: z.enum(['cash', 'transfer', 'pos_card']),
+    description: z.string().trim().min(2).max(300),
+    incurredOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'incurredOn must be YYYY-MM-DD.'),
+    attachmentId: z.string().uuid().nullable().optional(),
+    reason: z.string().trim().min(5).max(300),
+  })
+  .strict();
+
+export const UploadExpenseAttachmentSchema = z
+  .object({
+    fileName: z.string().trim().min(1).max(160),
+    mimeType: z.enum(['application/pdf', 'image/jpeg', 'image/png']),
+    contentBase64: z.string().min(8).max(7_200_000),
+    expenseId: z.string().uuid().nullable().optional(),
+  })
+  .strict();
+
 // Reports
+const FlexibleDateFilterInput = z
+  .string()
+  .trim()
+  .refine(
+    (v) => /^\d{4}-\d{2}-\d{2}$/.test(v) || !Number.isNaN(Date.parse(v)),
+    'Date filter must be a valid YYYY-MM-DD date or ISO timestamp.',
+  );
+
 export const ReportDateRangeQuerySchema = z.object({
-  from: z.string().datetime({ offset: true }).optional(),
-  to: z.string().datetime({ offset: true }).optional(),
+  from: FlexibleDateFilterInput.optional(),
+  to: FlexibleDateFilterInput.optional(),
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
 
 export const ReportExportQuerySchema = z.object({
   type: z.enum(['sales', 'expenses', 'inventory', 'debtors']),
-  from: z.string().datetime({ offset: true }).optional(),
-  to: z.string().datetime({ offset: true }).optional(),
+  from: FlexibleDateFilterInput.optional(),
+  to: FlexibleDateFilterInput.optional(),
 });
 
 // Billing & Subscriptions (D-01, D-07)
@@ -732,11 +1071,18 @@ export const SubscriptionVerifySchema = z
   .strict();
 
 // Offline Sync (D-05, D-09)
+const OperationIdempotencyKeySchema = z
+  .string()
+  .trim()
+  .regex(/^[A-Za-z0-9:_-]{16,128}$/, 'idempotencyKey must be 16-128 safe characters.')
+  .optional();
+
 export const SyncOperationSchema = z.discriminatedUnion('operationType', [
   z
     .object({
       operationType: z.literal('offline_sale'),
       clientOperationUuid: z.string().uuid(),
+      idempotencyKey: OperationIdempotencyKeySchema,
       occurredAt: z.string().datetime({ offset: true }),
       payload: CreateSaleSchema,
     })
@@ -745,6 +1091,7 @@ export const SyncOperationSchema = z.discriminatedUnion('operationType', [
     .object({
       operationType: z.literal('offline_customer_create'),
       clientOperationUuid: z.string().uuid(),
+      idempotencyKey: OperationIdempotencyKeySchema,
       occurredAt: z.string().datetime({ offset: true }),
       payload: CreateCustomerSchema,
     })
@@ -753,12 +1100,50 @@ export const SyncOperationSchema = z.discriminatedUnion('operationType', [
     .object({
       operationType: z.literal('offline_debt_payment'),
       clientOperationUuid: z.string().uuid(),
+      idempotencyKey: OperationIdempotencyKeySchema,
       occurredAt: z.string().datetime({ offset: true }),
       customerId: z.string().uuid(),
       payload: CreateDebtPaymentSchema,
     })
     .strict(),
+  z
+    .object({
+      operationType: z.literal('offline_expense'),
+      clientOperationUuid: z.string().uuid(),
+      idempotencyKey: OperationIdempotencyKeySchema,
+      occurredAt: z.string().datetime({ offset: true }),
+      payload: CreateExpenseSchema,
+    })
+    .strict(),
+  z
+    .object({
+      operationType: z.literal('offline_stock_movement'),
+      clientOperationUuid: z.string().uuid(),
+      idempotencyKey: OperationIdempotencyKeySchema,
+      occurredAt: z.string().datetime({ offset: true }),
+      payload: CreateStockAdjustmentSchema,
+    })
+    .strict(),
 ]);
+
+export interface SyncOperationOutcome {
+  clientOperationUuid: string;
+  idempotencyKey: string;
+  operationType:
+    | 'offline_sale'
+    | 'offline_customer_create'
+    | 'offline_debt_payment'
+    | 'offline_expense'
+    | 'offline_stock_movement';
+  status: 'applied' | 'conflict' | 'rejected';
+  verdict: 'accepted' | 'conflict' | 'rejected';
+  duplicate?: boolean;
+  entityId?: string;
+  receiptNumber?: string;
+  conflictId?: string;
+  errorCode?: string;
+  reason?: string;
+}
 
 export const SyncPushSchema = z
   .object({
@@ -789,7 +1174,7 @@ export interface PaginatedResult<T> {
 export interface AuditEventInput {
   businessId: string;
   actorUserId: string | null;
-  actorRole: 'owner' | 'manager' | 'cashier' | 'system' | null;
+  actorRole: BusinessRole | 'system' | null;
   action: string;
   entityType: string;
   entityId?: string | null;

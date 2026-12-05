@@ -17,6 +17,13 @@ import {
   type TenantMembershipSummary,
   type UserProfile,
 } from '../lib/identity-api';
+import {
+  clearEphemeralCachesOnLogout,
+  evaluateGrantAuthorization,
+  getLastActiveOfflineGrant,
+  listDeviceGrantsForUser,
+  type OfflineDeviceGrantRecord,
+} from '../lib/offline-db';
 import { clearDashboardSnapshotsForUser } from '../lib/offline-store';
 import { getSupabaseBrowserClient } from '../lib/supabase-browser';
 import { useFirebase } from './FirebaseContext';
@@ -34,6 +41,8 @@ export interface AuthContextValue {
   tenantEpoch: number;
   emailNotVerified: boolean;
   authError: string | null;
+  isOfflineSession?: boolean;
+  offlineGrant?: OfflineDeviceGrantRecord | null;
   selectBusiness: (businessId: string, options?: { allowPendingRefresh?: boolean }) => boolean;
   refreshAccount: () => Promise<void>;
   refreshAccessToken?: () => Promise<string | null>;
@@ -79,49 +88,149 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [tenantEpoch, setTenantEpoch] = useState<number>(0);
   const [emailNotVerified, setEmailNotVerified] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [isOfflineSession, setIsOfflineSession] = useState<boolean>(false);
+  const [offlineGrant, setOfflineGrant] = useState<OfflineDeviceGrantRecord | null>(null);
 
-  const loadAccountWithToken = useCallback(async (token: string | null) => {
-    if (!token) {
-      setProfile(null);
-      setMemberships([]);
-      setEmailNotVerified(false);
-      setAuthError(null);
-      setIsLoading(false);
-      return;
+  const hydrateVerifiedOfflineSession = useCallback(async (): Promise<boolean> => {
+    const lastGrant = await getLastActiveOfflineGrant();
+    if (!lastGrant) {
+      return false;
+    }
+    const authEval = evaluateGrantAuthorization(lastGrant);
+    if (!authEval.canWriteOffline) {
+      return false;
     }
 
-    setIsLoading(true);
+    const userGrants = await listDeviceGrantsForUser(lastGrant.userId);
+    const validGrants = userGrants.filter((g) => evaluateGrantAuthorization(g).canWriteOffline);
+    const grantsToUse = validGrants.length > 0 ? validGrants : [lastGrant];
+
+    // Deduplicate by businessId, keeping the most recently verified grant per business
+    const byBusiness = new Map<string, OfflineDeviceGrantRecord>();
+    for (const g of grantsToUse) {
+      const prev = byBusiness.get(g.businessId);
+      if (!prev || g.verifiedAt > prev.verifiedAt) {
+        byBusiness.set(g.businessId, g);
+      }
+    }
+
+    const offlineMemberships: TenantMembershipSummary[] = Array.from(byBusiness.values()).map(
+      (g) => ({
+        businessId: g.businessId,
+        businessName: g.businessName,
+        userId: g.userId,
+        role: g.role,
+        membershipStatus: 'active',
+        subscriptionStatus: g.subscriptionStatus,
+        limits: {
+          planId: 'offline-verified',
+          planCode: 'offline_verified',
+          displayName: 'Cached Plan (Verify Online)',
+          maxStaff: 0,
+          maxProducts: 0,
+          maxOfflineDevices: 0,
+        },
+        defaultLocationId: '',
+        effectivePermissions: g.effectivePermissions,
+      }),
+    );
+
+    setOfflineGrant(lastGrant);
+    setIsOfflineSession(true);
+    setProfile({
+      id: lastGrant.userId,
+      email: lastGrant.userEmail,
+      fullName: lastGrant.userFullName,
+      phone: null,
+      acceptedTermsAt: lastGrant.verifiedAt,
+    });
+    setMemberships(offlineMemberships);
+
+    const stored = readStoredBusinessId();
+    if (!stored || !offlineMemberships.some((m) => m.businessId === stored)) {
+      setSelectedBusinessId(lastGrant.businessId);
+      writeStoredBusinessId(lastGrant.businessId);
+    }
     setAuthError(null);
-    setEmailNotVerified(false);
-
-    const response = await fetchMe(token);
-    if (response.success && response.data) {
-      // Strictly retain only active server-authorized memberships
-      const activeOnly = response.data.memberships.filter((m) => m.membershipStatus === 'active');
-      setProfile(response.data.profile);
-      setMemberships(activeOnly);
-
-      // Sanitize localStorage immediately if it holds a revoked/unauthorized businessId
-      const stored = readStoredBusinessId();
-      if (stored && !activeOnly.some((m) => m.businessId === stored)) {
-        const fallbackId = activeOnly[0]?.businessId ?? null;
-        setSelectedBusinessId(fallbackId);
-        writeStoredBusinessId(fallbackId);
-      }
-    } else {
-      setProfile(null);
-      setMemberships([]);
-      if (response.error?.code === 'EMAIL_NOT_VERIFIED') {
-        setEmailNotVerified(true);
-      }
-      setAuthError(getFriendlyApiError(response.error, 'Unable to load account details.'));
-    }
-    setIsLoading(false);
+    return true;
   }, []);
+
+  const loadAccountWithToken = useCallback(
+    async (token: string | null) => {
+      if (!token) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          const restored = await hydrateVerifiedOfflineSession();
+          if (restored) {
+            setEmailNotVerified(false);
+            setIsLoading(false);
+            return;
+          }
+        }
+        setProfile(null);
+        setMemberships([]);
+        setOfflineGrant(null);
+        setIsOfflineSession(false);
+        setEmailNotVerified(false);
+        setAuthError(null);
+        setIsLoading(false);
+        return;
+      }
+
+      setIsLoading(true);
+      setAuthError(null);
+      setEmailNotVerified(false);
+
+      const response = await fetchMe(token);
+      if (response.success && response.data) {
+        // Strictly retain only active server-authorized memberships
+        const activeOnly = response.data.memberships.filter((m) => m.membershipStatus === 'active');
+        setProfile(response.data.profile);
+        setMemberships(activeOnly);
+        setIsOfflineSession(false);
+        setOfflineGrant(null);
+
+        // Sanitize localStorage immediately if it holds a revoked/unauthorized businessId
+        const stored = readStoredBusinessId();
+        if (stored && !activeOnly.some((m) => m.businessId === stored)) {
+          const fallbackId = activeOnly[0]?.businessId ?? null;
+          setSelectedBusinessId(fallbackId);
+          writeStoredBusinessId(fallbackId);
+        }
+      } else if (response.error?.code === 'NETWORK_ERROR') {
+        const restored = await hydrateVerifiedOfflineSession();
+        if (!restored) {
+          setProfile(null);
+          setMemberships([]);
+          setAuthError(getFriendlyApiError(response.error, 'Unable to load account details.'));
+        }
+      } else {
+        setProfile(null);
+        setMemberships([]);
+        setIsOfflineSession(false);
+        setOfflineGrant(null);
+        if (response.error?.code === 'EMAIL_NOT_VERIFIED') {
+          setEmailNotVerified(true);
+        }
+        setAuthError(getFriendlyApiError(response.error, 'Unable to load account details.'));
+      }
+      setIsLoading(false);
+    },
+    [hydrateVerifiedOfflineSession],
+  );
 
   useEffect(() => {
     if (!supabase) {
-      return;
+      let active = true;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        void Promise.resolve()
+          .then(() => hydrateVerifiedOfflineSession())
+          .finally(() => {
+            if (active) setIsLoading(false);
+          });
+      }
+      return () => {
+        active = false;
+      };
     }
 
     let mounted = true;
@@ -133,6 +242,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setSession(data.session);
       if (data.session?.access_token) {
         void loadAccountWithToken(data.session.access_token);
+      } else if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        void hydrateVerifiedOfflineSession().finally(() => {
+          if (mounted) setIsLoading(false);
+        });
       } else {
         setIsLoading(false);
       }
@@ -154,7 +267,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       mounted = false;
       subscription.subscription.unsubscribe();
     };
-  }, [supabase, loadAccountWithToken, firebaseUser]);
+  }, [supabase, loadAccountWithToken, hydrateVerifiedOfflineSession, firebaseUser]);
 
   const usingFirebaseSession = Boolean(!session && firebaseUser);
 
@@ -253,8 +366,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         },
       } as Session;
     }
+    if (isOfflineSession && offlineGrant && profile) {
+      return {
+        access_token: '',
+        refresh_token: '',
+        expires_in: 0,
+        token_type: 'bearer',
+        user: {
+          id: profile.id,
+          email: profile.email || undefined,
+          app_metadata: { provider: 'offline_verified_device' },
+          user_metadata: { full_name: profile.fullName },
+          aud: 'authenticated',
+          created_at: offlineGrant.verifiedAt,
+        },
+      } as Session;
+    }
     return null;
-  }, [session, usingFirebaseSession, firebaseUser, firebaseIdToken, firebaseDisplayName, profile]);
+  }, [
+    session,
+    usingFirebaseSession,
+    firebaseUser,
+    firebaseIdToken,
+    firebaseDisplayName,
+    profile,
+    isOfflineSession,
+    offlineGrant,
+  ]);
 
   const selectBusiness = useCallback(
     (businessId: string, options?: { allowPendingRefresh?: boolean }): boolean => {
@@ -331,6 +469,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     if (currentUserId) {
       clearDashboardSnapshotsForUser(currentUserId);
+      await clearEphemeralCachesOnLogout(currentUserId);
     }
 
     writeStoredBusinessId(null);
@@ -338,6 +477,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setFirebaseIdToken(null);
     setProfile(null);
     setMemberships([]);
+    setIsOfflineSession(false);
+    setOfflineGrant(null);
     setEmailNotVerified(false);
     setAuthError(null);
     setTenantEpoch((prev) => prev + 1);
@@ -363,6 +504,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       ? Boolean(firebaseUser && !firebaseUser.emailVerified)
       : emailNotVerified,
     authError: authError ?? (!profile ? firebaseError : null),
+    isOfflineSession,
+    offlineGrant,
     selectBusiness,
     refreshAccount,
     refreshAccessToken,

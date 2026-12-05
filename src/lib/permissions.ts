@@ -1,89 +1,268 @@
-export type ClientBusinessRole = 'owner' | 'manager' | 'cashier';
+export type ClientBusinessRole =
+  | 'owner'
+  | 'manager'
+  | 'cashier'
+  | 'inventory_officer'
+  | 'finance_officer';
+
+export type ClientInvitableRole = Exclude<ClientBusinessRole, 'owner'>;
+
+export type ClientPermissionAction = 'view' | 'create' | 'edit' | 'approve' | 'reverse' | 'export';
+
+export type ClientPermissionModule =
+  | 'sales'
+  | 'products'
+  | 'inventory'
+  | 'customers'
+  | 'expenses'
+  | 'reports'
+  | 'sync'
+  | 'staff'
+  | 'devices'
+  | 'audit'
+  | 'settings';
 
 export type ClientPermission =
-  | 'pos.sell'
   | 'receipts.view'
-  | 'customers.manage'
-  | 'debts.collect'
-  | 'products.view_selling'
-  | 'products.view_cost'
-  | 'products.manage'
+  | 'pos.sell'
   | 'sales.apply_discount'
   | 'sales.authorize_credit_override'
   | 'sales.void_or_return'
+  | 'products.view_selling'
+  | 'products.view_cost'
+  | 'products.manage'
+  | 'inventory.view'
   | 'inventory.receive_and_adjust'
+  | 'customers.view'
+  | 'customers.manage'
+  | 'debts.collect'
+  | 'debts.approve_adjustment'
+  | 'debts.reverse'
+  | 'expenses.view'
+  | 'expenses.create'
+  | 'expenses.edit'
+  | 'expenses.reverse'
   | 'expenses.manage'
-  | 'sync_conflicts.resolve'
+  | 'attachments.manage'
   | 'reports.view_basic'
+  | 'reports.view_inventory'
+  | 'reports.export'
+  | 'sync_conflicts.resolve'
   | 'staff.view'
+  | 'staff.invite'
+  | 'staff.suspend_operational'
   | 'staff.manage'
+  | 'staff.permissions_manage'
   | 'devices.view'
   | 'devices.register'
+  | 'devices.revoke_operational'
   | 'devices.revoke'
+  | 'audit_logs.view'
+  | 'audit_logs.export'
   | 'settings.manage'
-  | 'billing.manage'
-  | 'audit_logs.view';
+  | 'billing.manage';
+
+export const CLIENT_ROLE_LABELS: Record<ClientBusinessRole, string> = {
+  owner: 'Owner',
+  manager: 'Manager',
+  cashier: 'Cashier',
+  inventory_officer: 'Inventory Officer',
+  finance_officer: 'Finance Officer',
+};
+
+export const CLIENT_OPERATIONAL_ROLES: readonly ClientInvitableRole[] = [
+  'cashier',
+  'inventory_officer',
+];
+
+export const CLIENT_INVITABLE_ROLES: readonly ClientInvitableRole[] = [
+  'manager',
+  'cashier',
+  'inventory_officer',
+  'finance_officer',
+];
+
+export const OWNER_CEILING_CLIENT_PERMISSIONS: ReadonlySet<ClientPermission> = new Set<ClientPermission>([
+  'settings.manage',
+  'billing.manage',
+  'staff.manage',
+  'staff.permissions_manage',
+  'devices.revoke',
+]);
+
+export function formatRoleLabel(role: string | null | undefined): string {
+  if (!role) return 'Unknown';
+  if (role === 'system') return 'System';
+  if (role in CLIENT_ROLE_LABELS) {
+    return CLIENT_ROLE_LABELS[role as ClientBusinessRole];
+  }
+  return role.replace(/_/g, ' ');
+}
+
+export function isOperationalRole(role: ClientBusinessRole): boolean {
+  return role === 'cashier' || role === 'inventory_officer';
+}
 
 const CLIENT_ROLE_PERMISSIONS: Record<ClientBusinessRole, ReadonlySet<ClientPermission>> = {
   owner: new Set<ClientPermission>([
-    'pos.sell',
     'receipts.view',
-    'customers.manage',
-    'debts.collect',
-    'products.view_selling',
-    'products.view_cost',
-    'products.manage',
+    'pos.sell',
     'sales.apply_discount',
     'sales.authorize_credit_override',
     'sales.void_or_return',
+    'products.view_selling',
+    'products.view_cost',
+    'products.manage',
+    'inventory.view',
     'inventory.receive_and_adjust',
+    'customers.view',
+    'customers.manage',
+    'debts.collect',
+    'debts.approve_adjustment',
+    'debts.reverse',
+    'expenses.view',
+    'expenses.create',
+    'expenses.edit',
+    'expenses.reverse',
     'expenses.manage',
-    'sync_conflicts.resolve',
+    'attachments.manage',
     'reports.view_basic',
+    'reports.view_inventory',
+    'reports.export',
+    'sync_conflicts.resolve',
     'staff.view',
+    'staff.invite',
+    'staff.suspend_operational',
     'staff.manage',
+    'staff.permissions_manage',
     'devices.view',
     'devices.register',
+    'devices.revoke_operational',
     'devices.revoke',
+    'audit_logs.view',
+    'audit_logs.export',
     'settings.manage',
     'billing.manage',
-    'audit_logs.view',
   ]),
   manager: new Set<ClientPermission>([
-    'pos.sell',
     'receipts.view',
-    'customers.manage',
-    'debts.collect',
-    'products.view_selling',
-    'products.view_cost',
-    'products.manage',
+    'pos.sell',
     'sales.apply_discount',
     'sales.authorize_credit_override',
     'sales.void_or_return',
+    'products.view_selling',
+    'products.view_cost',
+    'products.manage',
+    'inventory.view',
     'inventory.receive_and_adjust',
-    'expenses.manage',
-    'sync_conflicts.resolve',
-    'reports.view_basic',
-    'staff.view',
-    'devices.view',
-    'devices.register',
-  ]),
-  cashier: new Set<ClientPermission>([
-    'pos.sell',
-    'receipts.view',
+    'customers.view',
     'customers.manage',
     'debts.collect',
-    'products.view_selling',
+    'debts.approve_adjustment',
+    'debts.reverse',
+    'expenses.view',
+    'expenses.create',
+    'expenses.edit',
+    'expenses.reverse',
+    'expenses.manage',
+    'attachments.manage',
+    'reports.view_basic',
+    'reports.view_inventory',
+    'reports.export',
+    'sync_conflicts.resolve',
+    'staff.view',
+    'staff.invite',
+    'staff.suspend_operational',
+    'devices.view',
     'devices.register',
+    'devices.revoke_operational',
+  ]),
+  cashier: new Set<ClientPermission>([
+    'receipts.view',
+    'pos.sell',
+    'products.view_selling',
+    'customers.view',
+    'customers.manage',
+    'debts.collect',
+    'devices.register',
+  ]),
+  inventory_officer: new Set<ClientPermission>([
+    'products.view_selling',
+    'products.view_cost',
+    'products.manage',
+    'inventory.view',
+    'inventory.receive_and_adjust',
+    'attachments.manage',
+    'reports.view_inventory',
+    'devices.register',
+  ]),
+  finance_officer: new Set<ClientPermission>([
+    'receipts.view',
+    'sales.authorize_credit_override',
+    'products.view_selling',
+    'products.view_cost',
+    'inventory.view',
+    'customers.view',
+    'customers.manage',
+    'debts.collect',
+    'debts.approve_adjustment',
+    'debts.reverse',
+    'expenses.view',
+    'expenses.create',
+    'expenses.edit',
+    'expenses.reverse',
+    'expenses.manage',
+    'attachments.manage',
+    'reports.view_basic',
+    'reports.view_inventory',
+    'reports.export',
+    'audit_logs.view',
+    'audit_logs.export',
   ]),
 };
 
+export interface PermissionBearingMembership {
+  role: ClientBusinessRole;
+  effectivePermissions?: ReadonlyArray<string>;
+}
+
 /**
- * UI display convenience helper mirroring the authoritative backend D-09 RBAC matrix.
- * All enforcement happens on /api/v1/* and PostgreSQL RLS.
+ * UI display convenience helper mirroring the authoritative backend 5-role RBAC matrix.
+ * All enforcement happens independently on /api/v1/* and PostgreSQL RLS/triggers.
  */
 export function canRoleAccess(role: ClientBusinessRole, permission: ClientPermission): boolean {
-  return CLIENT_ROLE_PERMISSIONS[role].has(permission);
+  return CLIENT_ROLE_PERMISSIONS[role]?.has(permission) ?? false;
+}
+
+/**
+ * Evaluates effective permissions for an authenticated membership, preferring
+ * server-hydrated `effectivePermissions` (including Owner-authorized overrides)
+ * while enforcing the Owner-ceiling invariant on non-owner accounts.
+ */
+export function canMembershipAccess(
+  membership: PermissionBearingMembership | null | undefined,
+  permission: ClientPermission,
+): boolean {
+  if (!membership) {
+    return false;
+  }
+  if (membership.role === 'owner') {
+    return CLIENT_ROLE_PERMISSIONS.owner.has(permission);
+  }
+  if (Array.isArray(membership.effectivePermissions)) {
+    if (OWNER_CEILING_CLIENT_PERMISSIONS.has(permission)) {
+      return false;
+    }
+    return membership.effectivePermissions.includes(permission);
+  }
+  return canRoleAccess(membership.role, permission);
+}
+
+export function canMembershipAccessAny(
+  membership: PermissionBearingMembership | null | undefined,
+  permissions: ReadonlyArray<ClientPermission>,
+): boolean {
+  return permissions.some((p) => canMembershipAccess(membership, p));
 }
 
 export type NavIconKey =
@@ -114,6 +293,7 @@ export interface NavItemDefinition {
   section?: 'primary' | 'system';
   release?: 1 | 2;
   requiredPermission?: ClientPermission;
+  requiredAnyPermissions?: ClientPermission[];
   mobilePrimary?: boolean;
   stageBadge?: string;
 }
@@ -151,7 +331,7 @@ export const APP_NAV_ITEMS: NavItemDefinition[] = [
     shortLabel: 'Stock',
     icon: 'inventory',
     section: 'primary',
-    requiredPermission: 'inventory.receive_and_adjust',
+    requiredPermission: 'inventory.view',
   },
   {
     path: '/app/products',
@@ -177,7 +357,7 @@ export const APP_NAV_ITEMS: NavItemDefinition[] = [
     icon: 'customers',
     section: 'primary',
     release: 1,
-    requiredPermission: 'customers.manage',
+    requiredPermission: 'customers.view',
   },
   {
     path: '/app/suppliers',
@@ -194,7 +374,7 @@ export const APP_NAV_ITEMS: NavItemDefinition[] = [
     shortLabel: 'Expenses',
     icon: 'expenses',
     section: 'primary',
-    requiredPermission: 'expenses.manage',
+    requiredPermission: 'expenses.view',
   },
   {
     path: '/app/debts',
@@ -210,7 +390,7 @@ export const APP_NAV_ITEMS: NavItemDefinition[] = [
     shortLabel: 'Reports',
     icon: 'reports',
     section: 'primary',
-    requiredPermission: 'reports.view_basic',
+    requiredAnyPermissions: ['reports.view_basic', 'reports.view_inventory'],
   },
   {
     path: '/app/staff',
@@ -250,7 +430,13 @@ export const APP_NAV_ITEMS: NavItemDefinition[] = [
     shortLabel: 'Sync',
     icon: 'sync',
     section: 'system',
-    requiredPermission: 'pos.sell',
+    requiredAnyPermissions: [
+      'pos.sell',
+      'expenses.create',
+      'debts.collect',
+      'inventory.receive_and_adjust',
+      'sync_conflicts.resolve',
+    ],
   },
   {
     path: '/app/devices',
@@ -258,7 +444,7 @@ export const APP_NAV_ITEMS: NavItemDefinition[] = [
     shortLabel: 'Devices',
     icon: 'devices',
     section: 'system',
-    requiredPermission: 'devices.register',
+    requiredAnyPermissions: ['devices.view', 'devices.register'],
   },
   {
     path: '/app/audit-logs',
@@ -275,14 +461,20 @@ export function isRelease2NavEnabled(): boolean {
 }
 
 export function getVisibleNavItems(
-  role: ClientBusinessRole,
+  roleOrMembership: ClientBusinessRole | PermissionBearingMembership,
   options?: { includeRelease2?: boolean },
 ): NavItemDefinition[] {
   const allowRelease2 = options?.includeRelease2 ?? isRelease2NavEnabled();
+  const membership: PermissionBearingMembership =
+    typeof roleOrMembership === 'string' ? { role: roleOrMembership } : roleOrMembership;
+
   return APP_NAV_ITEMS.filter((item) => {
     if (item.release === 2 && !allowRelease2) {
       return false;
     }
-    return !item.requiredPermission || canRoleAccess(role, item.requiredPermission);
+    if (item.requiredAnyPermissions && item.requiredAnyPermissions.length > 0) {
+      return canMembershipAccessAny(membership, item.requiredAnyPermissions);
+    }
+    return !item.requiredPermission || canMembershipAccess(membership, item.requiredPermission);
   });
 }

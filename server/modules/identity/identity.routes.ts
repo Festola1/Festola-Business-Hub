@@ -1,6 +1,10 @@
 import express, { type NextFunction, type Response, type Router } from 'express';
 import { z } from 'zod';
-import { requirePermission, requireWritableSubscription } from '../../lib/rbac.ts';
+import {
+  requireAnyPermission,
+  requirePermission,
+  requireWritableSubscription,
+} from '../../lib/rbac.ts';
 import type { AuthTokenVerifier } from '../../lib/supabase-admin.ts';
 import { ApiError } from '../../middleware/error-handler.ts';
 import {
@@ -13,12 +17,13 @@ import type { IdentityRepository } from './identity.repository.ts';
 import { IdentityService } from './identity.service.ts';
 import {
   AcceptInvitationSchema,
+  AuditLogQuerySchema,
   CreateBusinessSchema,
   InviteStaffSchema,
-  PaginationQuerySchema,
   RegisterDeviceSchema,
   UpdateBusinessSettingsSchema,
   UpdateProfileSchema,
+  UpdateStaffPermissionsSchema,
   UpdateStaffRoleSchema,
 } from './identity.types.ts';
 
@@ -144,6 +149,16 @@ export function createIdentityRouter(
   );
 
   router.get(
+    '/staff/role-matrix',
+    requireTenant,
+    requirePermission('staff.view'),
+    asyncHandler(async (_req, res) => {
+      const matrix = getService().getRoleMatrix();
+      res.status(200).json({ success: true, data: matrix });
+    }),
+  );
+
+  router.get(
     '/staff',
     requireTenant,
     requirePermission('staff.view'),
@@ -156,7 +171,7 @@ export function createIdentityRouter(
   router.post(
     '/staff/invitations',
     requireTenant,
-    requirePermission('staff.manage'),
+    requireAnyPermission('staff.manage', 'staff.invite'),
     requireWritableSubscription,
     asyncHandler(async (req, res) => {
       const input = parseBody(InviteStaffSchema, req.body);
@@ -168,7 +183,7 @@ export function createIdentityRouter(
   router.patch(
     '/staff/:userId/role',
     requireTenant,
-    requirePermission('staff.manage'),
+    requireAnyPermission('staff.manage', 'staff.suspend_operational'),
     requireWritableSubscription,
     asyncHandler(async (req, res) => {
       const targetUserId = parseUuidParam(req.params.userId, 'userId');
@@ -182,10 +197,27 @@ export function createIdentityRouter(
     }),
   );
 
+  router.put(
+    '/staff/:userId/permissions',
+    requireTenant,
+    requirePermission('staff.permissions_manage'),
+    requireWritableSubscription,
+    asyncHandler(async (req, res) => {
+      const targetUserId = parseUuidParam(req.params.userId, 'userId');
+      const input = parseBody(UpdateStaffPermissionsSchema, req.body);
+      const membership = await getService().updateStaffPermissions(
+        req.tenantContext!,
+        targetUserId,
+        input,
+      );
+      res.status(200).json({ success: true, data: { membership } });
+    }),
+  );
+
   router.post(
     '/staff/invitations/:invitationId/revoke',
     requireTenant,
-    requirePermission('staff.manage'),
+    requireAnyPermission('staff.manage', 'staff.invite'),
     requireWritableSubscription,
     asyncHandler(async (req, res) => {
       const invitationId = parseUuidParam(req.params.invitationId, 'invitationId');
@@ -197,7 +229,7 @@ export function createIdentityRouter(
   router.post(
     '/staff/:userId/suspend',
     requireTenant,
-    requirePermission('staff.manage'),
+    requireAnyPermission('staff.manage', 'staff.suspend_operational'),
     requireWritableSubscription,
     asyncHandler(async (req, res) => {
       const targetUserId = parseUuidParam(req.params.userId, 'userId');
@@ -209,7 +241,7 @@ export function createIdentityRouter(
   router.post(
     '/staff/:userId/reactivate',
     requireTenant,
-    requirePermission('staff.manage'),
+    requireAnyPermission('staff.manage', 'staff.suspend_operational'),
     requireWritableSubscription,
     asyncHandler(async (req, res) => {
       const targetUserId = parseUuidParam(req.params.userId, 'userId');
@@ -265,7 +297,7 @@ export function createIdentityRouter(
   router.post(
     '/devices/:deviceId/revoke',
     requireTenant,
-    requirePermission('devices.revoke'),
+    requireAnyPermission('devices.revoke', 'devices.revoke_operational'),
     requireWritableSubscription,
     asyncHandler(async (req, res) => {
       const deviceId = parseUuidParam(req.params.deviceId, 'deviceId');
@@ -279,11 +311,24 @@ export function createIdentityRouter(
     requireTenant,
     requirePermission('audit_logs.view'),
     asyncHandler(async (req, res) => {
-      const query = parseBody(PaginationQuerySchema, req.query);
-      const logs = await getService().listAuditLogs(req.tenantContext!, query.limit, query.offset);
+      const query = parseBody(AuditLogQuerySchema, req.query);
+      const logs = await getService().listAuditLogs(req.tenantContext!, query);
       res
         .status(200)
         .json({ success: true, data: { logs, limit: query.limit, offset: query.offset } });
+    }),
+  );
+
+  router.get(
+    '/audit-logs/export',
+    requireTenant,
+    requirePermission('audit_logs.export'),
+    asyncHandler(async (req, res) => {
+      const query = parseBody(AuditLogQuerySchema, req.query);
+      const exported = await getService().exportAuditLogsCsv(req.tenantContext!, query);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
+      res.status(200).send(exported.csv);
     }),
   );
 

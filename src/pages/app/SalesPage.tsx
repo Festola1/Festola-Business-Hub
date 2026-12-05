@@ -29,7 +29,7 @@ import {
 import { getFriendlyApiError } from '../../lib/error-messages';
 import { formatDateTime, formatMoney, formatQty, generateUuid } from '../../lib/format';
 import { fetchCurrentBusiness } from '../../lib/identity-api';
-import { canRoleAccess } from '../../lib/permissions';
+import { canMembershipAccess } from '../../lib/permissions';
 import { emitWorkspaceEvent, useWorkspaceEventTick } from '../../lib/workspace-events';
 
 interface ReturnLineDraft {
@@ -69,8 +69,7 @@ export default function SalesPage() {
   const isOnline = useOnlineStatus();
   const { pushToast } = useToast();
 
-  const role = activeMembership?.role ?? 'cashier';
-  const canVoidOrReturn = canRoleAccess(role, 'sales.void_or_return');
+  const canVoidOrReturn = canMembershipAccess(activeMembership, 'sales.void_or_return');
   const isReadOnly =
     activeMembership?.subscriptionStatus === 'read_only' ||
     activeMembership?.subscriptionStatus === 'cancelled';

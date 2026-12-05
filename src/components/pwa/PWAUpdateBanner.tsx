@@ -11,7 +11,13 @@ export function PWAUpdateBanner() {
   const [applyUpdate, setApplyUpdate] = useState<(() => Promise<void>) | null>(null);
 
   useEffect(() => {
-    if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
+    let swSupported: boolean;
+    try {
+      swSupported = typeof window !== 'undefined' && 'serviceWorker' in navigator;
+    } catch {
+      swSupported = false;
+    }
+    if (!swSupported) {
       return;
     }
 

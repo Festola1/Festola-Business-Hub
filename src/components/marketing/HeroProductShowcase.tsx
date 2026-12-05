@@ -24,11 +24,11 @@ export function HeroBackgroundLayer() {
         alt=""
         referrerPolicy="no-referrer"
         onError={() => setImageError(true)}
-        className="h-full w-full object-cover object-[78%_18%]"
+        className="h-full w-full object-cover object-[78%_18%] brightness-105 contrast-105 saturate-105"
       />
-      {/* Directional readability fade on the left half only — leaves the shop owner completely clear on the right */}
-      <div className="absolute inset-0 bg-gradient-to-r from-white/95 via-white/80 via-[46%] to-transparent" />
-      <div className="absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-white/80 to-transparent" />
+      {/* Directional readability fade on the left half only — leaves the shop owner bright and clear on the right */}
+      <div className="absolute inset-0 bg-gradient-to-r from-white/85 via-white/60 via-[40%] to-transparent" />
+      <div className="absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-white/50 to-transparent" />
     </div>
   );
 }
@@ -51,7 +51,7 @@ export function HeroMobilePhoto() {
         alt="Smiling Nigerian small-business shop owner standing in a bright, modern retail store"
         referrerPolicy="no-referrer"
         onError={() => setImageError(true)}
-        className="aspect-[4/3] w-full object-cover object-[75%_18%]"
+        className="aspect-[4/3] w-full object-cover object-[75%_18%] brightness-105 contrast-105 saturate-105"
       />
     </div>
   );

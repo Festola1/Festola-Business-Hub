@@ -238,7 +238,7 @@ describe('Complete Frontend Operational Modules', () => {
     expect(screen.queryByRole('button', { name: /Add product/i })).not.toBeInTheDocument();
   });
 
-  it('InventoryPage loads stock movements and restock batches without any stock_counts UI (C-02)', async () => {
+  it('InventoryPage loads stock movements, reconciliation, and restock batches with stock count support and no PO/transfer UI', async () => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes('/products?')) {
@@ -252,6 +252,7 @@ describe('Complete Frontend Operational Modules', () => {
               barcode: null,
               name: 'Mama Gold Rice 50kg',
               unit: 'bag',
+              imageUrl: null,
               sellingPrice: '85000.00',
               weightedAvgCost: '74000.00',
               onHand: '10',
@@ -262,6 +263,37 @@ describe('Complete Frontend Operational Modules', () => {
               updatedAt: '2026-11-01T00:00:00Z',
             },
           ],
+        });
+      }
+      if (url.includes('/inventory/reconciliation')) {
+        return jsonResponse({
+          reconciliation: {
+            reconciled: true,
+            checkedAt: '2026-11-19T10:05:00Z',
+            totalProducts: 1,
+            activeProducts: 1,
+            reconciledProducts: 1,
+            discrepancyCount: 0,
+            lowStockCount: 0,
+            totalValuation: '740000.00',
+            items: [
+              {
+                productId: 'prod-1',
+                name: 'Mama Gold Rice 50kg',
+                sku: 'RICE-50',
+                unit: 'bag',
+                isActive: true,
+                onHand: '10.000',
+                ledgerSum: '10.000',
+                discrepancy: '0.000',
+                isReconciled: true,
+                reorderLevel: '3.000',
+                isLowStock: false,
+                weightedAvgCost: '74000.00',
+                valuationValue: '740000.00',
+              },
+            ],
+          },
         });
       }
       if (url.includes('/inventory/movements')) {
@@ -305,10 +337,12 @@ describe('Complete Frontend Operational Modules', () => {
     }) as typeof fetch;
 
     renderWithProviders(<InventoryPage />, 'manager');
-    expect(await screen.findByText(/Mama Gold Rice 50kg/i)).toBeInTheDocument();
+    expect((await screen.findAllByText(/Mama Gold Rice 50kg/i)).length).toBeGreaterThan(0);
     expect(screen.getByRole('button', { name: /Receive restock/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Stock Adjustment/i })).toBeInTheDocument();
-    expect(screen.queryByText(/Stock Count/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Stock Count/i })).toBeInTheDocument();
+    expect(screen.queryByText(/Purchase Order/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Branch Transfer/i)).not.toBeInTheDocument();
   });
 
   it('PosPage adds an item, completes checkout with POST /api/v1/sales, and opens immutable ReceiptModal', async () => {

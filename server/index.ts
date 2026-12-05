@@ -2,6 +2,7 @@ import express, { type Express } from 'express';
 import { loadServerEnv, type ServerEnv } from './config/env.ts';
 import { createDbPool } from './lib/db.ts';
 import { createFirebaseAuthVerifier } from './lib/firebase-admin.ts';
+import { getSharedLocalPersistentRepositories } from './lib/local-store.ts';
 import { createSupabaseAuthVerifier, type AuthTokenVerifier } from './lib/supabase-admin.ts';
 import {
   InMemoryIdempotencyRecordStore,
@@ -114,11 +115,27 @@ export function createApiApp(
       if (!deps.idempotencyStore) {
         idempotencyStore = new PgIdempotencyRecordStore(dbPool);
       }
+    } else if (env.NODE_ENV !== 'test') {
+      const localRepos = getSharedLocalPersistentRepositories();
+      if (deps.identityRepository === undefined) {
+        identityRepository = localRepos.identityRepository;
+      }
+      if (deps.platformAdminRepository === undefined) {
+        platformAdminRepository = localRepos.platformAdminRepository;
+      }
+      if (deps.commerceRepository === undefined) {
+        commerceRepository = localRepos.commerceRepository;
+      }
+      if (!deps.idempotencyStore) {
+        idempotencyStore = localRepos.idempotencyStore;
+      }
     }
   }
 
   app.disable('x-powered-by');
   app.use(securityHeadersMiddleware);
+  // Controlled receipt attachments allow up to 5 MB binary (~6.7 MB base64) strictly on this route.
+  app.use('/api/v1/expenses/attachments', express.json({ limit: '8mb' }));
   app.use(
     express.json({
       limit: '1mb',
@@ -142,6 +159,8 @@ export function createApiApp(
         businessId: req.tenantContext?.businessId,
         role: req.tenantContext?.role,
         subscriptionStatus: req.tenantContext?.subscriptionStatus,
+        effectivePermissions: req.tenantContext?.effectivePermissions ?? [],
+        deviceId: req.tenantContext?.deviceId ?? null,
       },
     });
   });
@@ -164,6 +183,7 @@ export function createApiApp(
       return new CommerceService(commerceRepository, {
         paystack: paystackGateway,
         paystackWebhookSecret: env.PAYSTACK_WEBHOOK_SECRET || env.PAYSTACK_SECRET_KEY,
+        idempotencyStore,
       });
     },
     rateLimiters: {

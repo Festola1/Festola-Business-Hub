@@ -1,11 +1,44 @@
 import { z } from 'zod';
 
-export type BusinessRole = 'owner' | 'manager' | 'cashier';
-export type InvitableRole = 'manager' | 'cashier';
+export const BUSINESS_ROLES = [
+  'owner',
+  'manager',
+  'cashier',
+  'inventory_officer',
+  'finance_officer',
+] as const;
+
+export type BusinessRole = (typeof BUSINESS_ROLES)[number];
+
+export const INVITABLE_ROLES = [
+  'manager',
+  'cashier',
+  'inventory_officer',
+  'finance_officer',
+] as const;
+
+export type InvitableRole = (typeof INVITABLE_ROLES)[number];
+
+export const OPERATIONAL_ROLES = ['cashier', 'inventory_officer'] as const;
+export type OperationalRole = (typeof OPERATIONAL_ROLES)[number];
+
 export type MembershipStatus = 'active' | 'suspended' | 'revoked';
 export type SubscriptionStatus = 'trialing' | 'active' | 'grace_period' | 'read_only' | 'cancelled';
 export type TaxMode = 'exclusive' | 'inclusive';
 export type DeviceStatus = 'active' | 'revoked';
+export type PermissionOverrideEffect = 'grant' | 'deny';
+
+export interface StaffPermissionOverrideRecord {
+  id: string;
+  businessId: string;
+  userId: string;
+  permissionCode: string;
+  effect: PermissionOverrideEffect;
+  reason: string;
+  grantedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface UserProfileRecord {
   id: string;
@@ -81,6 +114,8 @@ export interface BusinessMembershipRecord {
   fullName?: string;
   invitedBy: string | null;
   revokedAt: string | null;
+  permissionOverrides?: StaffPermissionOverrideRecord[];
+  effectivePermissions?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -126,6 +161,17 @@ export interface AuditLogRecord {
   createdAt: string;
 }
 
+export interface AuditLogQueryFilters {
+  limit: number;
+  offset: number;
+  action?: string;
+  actorRole?: BusinessRole | 'system';
+  entityType?: string;
+  search?: string;
+  from?: string;
+  to?: string;
+}
+
 export interface ActiveTenantMembership {
   businessId: string;
   businessName: string;
@@ -135,6 +181,9 @@ export interface ActiveTenantMembership {
   subscriptionStatus: SubscriptionStatus;
   limits: SubscriptionPlanLimits;
   defaultLocationId: string;
+  permissionOverrides?: StaffPermissionOverrideRecord[];
+  effectivePermissions?: string[];
+  deviceId?: string | null;
 }
 
 // ============================================================================
@@ -189,7 +238,7 @@ export const InviteStaffSchema = z.object({
     .trim()
     .email()
     .transform((v) => v.toLowerCase()),
-  role: z.enum(['manager', 'cashier']),
+  role: z.enum(INVITABLE_ROLES),
 });
 
 export const AcceptInvitationSchema = z.object({
@@ -197,7 +246,19 @@ export const AcceptInvitationSchema = z.object({
 });
 
 export const UpdateStaffRoleSchema = z.object({
-  role: z.enum(['manager', 'cashier']),
+  role: z.enum(INVITABLE_ROLES),
+});
+
+export const UpdateStaffPermissionsSchema = z.object({
+  reason: z.string().trim().min(3).max(240),
+  overrides: z
+    .array(
+      z.object({
+        permissionCode: z.string().trim().min(3).max(80),
+        effect: z.enum(['grant', 'deny']),
+      }),
+    )
+    .max(50),
 });
 
 export const RegisterDeviceSchema = z.object({
@@ -208,4 +269,25 @@ export const RegisterDeviceSchema = z.object({
 export const PaginationQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
   offset: z.coerce.number().int().min(0).default(0),
+});
+
+const IsoOrDateStringSchema = z
+  .string()
+  .trim()
+  .refine(
+    (val) =>
+      /^\d{4}-\d{2}-\d{2}$/.test(val) ||
+      (!Number.isNaN(Date.parse(val)) && val.includes('T')),
+    { message: 'Must be a valid YYYY-MM-DD date or ISO-8601 timestamp.' },
+  );
+
+export const AuditLogQuerySchema = PaginationQuerySchema.extend({
+  action: z.string().trim().min(1).max(80).optional(),
+  actorRole: z
+    .enum(['owner', 'manager', 'cashier', 'inventory_officer', 'finance_officer', 'system'])
+    .optional(),
+  entityType: z.string().trim().min(1).max(80).optional(),
+  search: z.string().trim().min(1).max(120).optional(),
+  from: IsoOrDateStringSchema.optional(),
+  to: IsoOrDateStringSchema.optional(),
 });

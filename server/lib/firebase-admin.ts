@@ -1,10 +1,26 @@
+import fs from 'fs';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth, type Auth } from 'firebase-admin/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
-import { isCloudSqlConfigured } from '../../src/db/index.ts';
+import { isCloudSqlReachable } from '../../src/db/index.ts';
 import { firebaseUidToUuid, getOrCreateFirebaseUser } from '../../src/db/users.ts';
 import { ApiError } from '../middleware/error-handler.ts';
 import type { AuthTokenVerifier, VerifiedAuthUser } from './supabase-admin.ts';
+
+interface FirebaseAppletConfig {
+  projectId?: string;
+}
+
+function loadFirebaseAppletConfig(): FirebaseAppletConfig {
+  try {
+    const configUrl = new URL('../../firebase-applet-config.json', import.meta.url);
+    const raw = fs.readFileSync(configUrl, 'utf8');
+    return JSON.parse(raw) as FirebaseAppletConfig;
+  } catch {
+    return {};
+  }
+}
+
+const firebaseConfig = loadFirebaseAppletConfig();
 
 function hasValidFirebaseProjectId(): boolean {
   const projectId = typeof firebaseConfig.projectId === 'string' ? firebaseConfig.projectId : '';
@@ -32,7 +48,7 @@ export function getFirebaseAdminAuth(): Auth | null {
 
 /**
  * Server-side Firebase ID Token verifier (`verifyIdToken` requires zero IAM).
- * Synchronizes the verified Firebase account to PostgreSQL `user_profiles` when Cloud SQL is active.
+ * Synchronizes the verified Firebase account to PostgreSQL `user_profiles` when PostgreSQL is reachable.
  */
 export function createFirebaseAuthVerifier(): AuthTokenVerifier | null {
   const adminAuth = getFirebaseAdminAuth();
@@ -60,7 +76,7 @@ export function createFirebaseAuthVerifier(): AuthTokenVerifier | null {
           : (email.split('@')[0] ?? 'Festola User');
 
       let resolvedUserId = firebaseUidToUuid(decoded.uid);
-      if (isCloudSqlConfigured()) {
+      if (isCloudSqlReachable() || Boolean(process.env.DATABASE_URL)) {
         try {
           const synced = await getOrCreateFirebaseUser({
             uid: decoded.uid,

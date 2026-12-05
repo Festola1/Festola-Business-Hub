@@ -2,7 +2,7 @@ export interface StaffInvitationEmailParams {
   gmailAccessToken: string;
   toEmail: string;
   businessName: string;
-  role: 'manager' | 'cashier';
+  role: 'manager' | 'cashier' | 'inventory_officer' | 'finance_officer';
   inviterName?: string | null;
   acceptUrl: string;
   expiresAt: string;
@@ -63,7 +63,13 @@ export function buildStaffInvitationMimeMessage(
 ): string {
   const to = sanitizeHeaderValue(params.toEmail);
   const businessName = sanitizeHeaderValue(params.businessName || 'Festola Business Hub');
-  const roleLabel = params.role === 'manager' ? 'Manager' : 'Cashier';
+  const roleLabelMap: Record<StaffInvitationEmailParams['role'], string> = {
+    manager: 'Manager',
+    cashier: 'Cashier',
+    inventory_officer: 'Inventory Officer',
+    finance_officer: 'Finance Officer',
+  };
+  const roleLabel = roleLabelMap[params.role] ?? 'Staff Member';
   const inviterLabel = sanitizeHeaderValue(params.inviterName?.trim() || 'A business owner');
   const acceptUrl = sanitizeHeaderValue(params.acceptUrl);
   const expiresFormatted = new Date(params.expiresAt).toLocaleDateString(undefined, {

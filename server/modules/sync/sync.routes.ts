@@ -48,7 +48,6 @@ export function createSyncRouter(deps: DomainRouterDeps): Router {
   router.post(
     '/sync/push',
     deps.requireTenant,
-    requirePermission('pos.sell'),
     requireWritableSubscription,
     deps.rateLimiters.syncPush,
     requireIdempotencyKey,

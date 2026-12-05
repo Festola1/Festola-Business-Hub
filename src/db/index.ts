@@ -28,6 +28,17 @@ function hasAvailableSqlSocket(host: string | undefined): boolean {
   }
 }
 
+export function isCloudSqlReachable(
+  env: {
+    SQL_HOST?: string;
+    SQL_USER?: string;
+    SQL_PASSWORD?: string;
+    SQL_DB_NAME?: string;
+  } = process.env,
+): boolean {
+  return isCloudSqlConfigured(env) && hasAvailableSqlSocket(env.SQL_HOST);
+}
+
 export const createPool = (): Pool => {
   if (!global._postgresPool) {
     const useConnectionString =

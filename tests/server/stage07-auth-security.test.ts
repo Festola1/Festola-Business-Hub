@@ -786,10 +786,20 @@ describe('Stage 07 Two-Business Negative Security, Storage Isolation & Platform-
       ).status,
     ).toBe(403);
 
+    // Manager cannot suspend Owner or permanently revoke staff (Owner-only governance)
     expect(
       (
         await request(app)
-          .post('/api/v1/staff/11111111-1111-4111-8111-111111111103/suspend')
+          .post('/api/v1/staff/11111111-1111-4111-8111-111111111101/suspend')
+          .set('Authorization', 'Bearer jwt-manager-a')
+          .set('X-Business-ID', bizAId)
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await request(app)
+          .post('/api/v1/staff/11111111-1111-4111-8111-111111111103/revoke')
           .set('Authorization', 'Bearer jwt-manager-a')
           .set('X-Business-ID', bizAId)
       ).status,

@@ -765,4 +765,85 @@ describe('POS & Sales Verification Gate (Reconciliation, Atomicity, Concurrency,
       .filter((a) => a.action === 'sale.returned');
     expect(returnAudits).toHaveLength(2);
   });
+
+  it('applies approved exclusive tax rules and reconciles full audited voids while preserving the original receipt', async () => {
+    const { app, commerceRepo } = createPosVerificationHarness({
+      taxEnabled: true,
+      taxRate: '7.5000',
+    });
+
+    const prodRes = await request(app)
+      .post('/api/v1/products')
+      .set('Authorization', 'Bearer jwt-owner')
+      .set('X-Business-ID', BIZ_ID)
+      .set('Idempotency-Key', randomUUID())
+      .send({
+        name: 'Taxable Beverage Pack',
+        costPrice: '1000.00',
+        sellingPrice: '2000.00',
+        openingStock: '20.000',
+        isTaxExempt: false,
+      });
+    expect(prodRes.status).toBe(201);
+    const productId = prodRes.body.data.product.id as string;
+
+    // 2 units @ 2,000 = 4,000 subtotal + 7.5% exclusive VAT (300) = 4,300 total
+    const saleRes = await request(app)
+      .post('/api/v1/sales')
+      .set('Authorization', 'Bearer jwt-owner')
+      .set('X-Business-ID', BIZ_ID)
+      .set('Idempotency-Key', randomUUID())
+      .send({
+        items: [{ productId, quantity: '2.000', discountAmount: '0.00' }],
+        payments: [{ method: 'pos_card', amount: '4300.00', referenceNote: 'POS-7721' }],
+      });
+    expect(saleRes.status).toBe(201);
+    const sale = saleRes.body.data.sale;
+    expect(sale.subtotalAmount).toBe('4000.00');
+    expect(sale.taxAmount).toBe('300.00');
+    expect(sale.totalAmount).toBe('4300.00');
+    expect(sale.receipt.snapshotPayload.taxEnabled).toBe(true);
+    expect(sale.receipt.snapshotPayload.taxAmount).toBe('300.00');
+
+    // Full audited void restocks 2 units (18 -> 20) and preserves the original receipt
+    const voidRes = await request(app)
+      .post(`/api/v1/sales/${sale.id}/void`)
+      .set('Authorization', 'Bearer jwt-owner')
+      .set('X-Business-ID', BIZ_ID)
+      .set('Idempotency-Key', randomUUID())
+      .send({
+        reason: 'Customer cancelled card purchase at counter',
+        disposition: 'restock',
+        refundMethod: 'pos_card',
+        refundReferenceNote: 'REV-7721',
+      });
+    expect(voidRes.status).toBe(200);
+    expect(voidRes.body.data.sale.status).toBe('voided');
+    expect(voidRes.body.data.saleReturn.totalReversed).toBe('4300.00');
+
+    const prodAfter = await request(app)
+      .get(`/api/v1/products/${productId}`)
+      .set('Authorization', 'Bearer jwt-owner')
+      .set('X-Business-ID', BIZ_ID);
+    expect(prodAfter.body.data.product.onHand).toBe('20.000');
+
+    const receiptAfterVoid = await request(app)
+      .get(`/api/v1/receipts/${sale.receipt.id}`)
+      .set('Authorization', 'Bearer jwt-owner')
+      .set('X-Business-ID', BIZ_ID);
+    expect(receiptAfterVoid.status).toBe(200);
+    expect(receiptAfterVoid.body.data.receipt.snapshotPayload.totalAmount).toBe('4300.00');
+
+    expect(
+      commerceRepo
+        .getAuditLogs(BIZ_ID)
+        .some(
+          (a) =>
+            a.action === 'sale.voided' &&
+            a.entityId === voidRes.body.data.saleReturn.id &&
+            a.metadata?.saleId === sale.id,
+        ),
+    ).toBe(true);
+  });
 });
+

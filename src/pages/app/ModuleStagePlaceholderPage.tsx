@@ -1,7 +1,7 @@
 import { Link } from 'react-router';
 import { Card, PageHeader } from '../../components/ui/Feedback';
 import { useAuth } from '../../contexts/AuthContext';
-import { canRoleAccess } from '../../lib/permissions';
+import { canMembershipAccess, formatRoleLabel } from '../../lib/permissions';
 
 interface ModuleStagePlaceholderPageProps {
   title: string;
@@ -64,8 +64,8 @@ export default function ModuleStagePlaceholderPage({
             </div>
             <div>
               <dt className="text-xs text-[#52525B]">Verified Role</dt>
-              <dd className="mt-1 font-medium capitalize text-[#18181B]">
-                {activeMembership.role}
+              <dd className="mt-1 font-medium text-[#18181B]">
+                {formatRoleLabel(activeMembership.role)}
               </dd>
             </div>
             <div>
@@ -79,7 +79,7 @@ export default function ModuleStagePlaceholderPage({
         )}
 
         <div className="mt-6 flex flex-wrap gap-3 border-t border-[#E4E4E7] pt-5">
-          {activeMembership && canRoleAccess(activeMembership.role, 'settings.manage') && (
+          {canMembershipAccess(activeMembership, 'settings.manage') && (
             <Link
               to="/app/settings"
               className="inline-flex min-h-[44px] items-center rounded-lg bg-[#991B1B] px-4 py-2 text-sm font-medium text-white hover:bg-[#7F1D1D]"
@@ -93,7 +93,7 @@ export default function ModuleStagePlaceholderPage({
           >
             Open Notifications
           </Link>
-          {activeMembership && canRoleAccess(activeMembership.role, 'staff.view') && (
+          {canMembershipAccess(activeMembership, 'staff.view') && (
             <Link
               to="/app/staff"
               className="inline-flex min-h-[44px] items-center rounded-lg border border-[#E4E4E7] bg-white px-4 py-2 text-sm font-medium text-[#18181B] hover:bg-[#F4F5F7]"

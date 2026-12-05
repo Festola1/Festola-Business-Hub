@@ -32,33 +32,55 @@ export default function FeaturesPage() {
 
       <main>
         {/* Hero Banner */}
-        <section className="border-b border-[#EAECF0] bg-white py-16 sm:py-20">
-          <div className="mx-auto max-w-5xl px-4 text-center sm:px-6 lg:px-8">
-            <div className="inline-flex items-center gap-2 rounded-full bg-[#FFF1F1] px-4 py-1.5 text-xs font-bold uppercase tracking-wider text-[#D90000]">
-              <Layers className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Platform Capabilities</span>
+        <section className="relative overflow-hidden border-b border-[#EAECF0] bg-white pb-14 pt-10 sm:pb-16 sm:pt-14 lg:flex lg:min-h-[540px] lg:items-center lg:pb-20 lg:pt-20">
+          {/* Full-bleed unobstructed background image on desktop matching the Home page hero */}
+          <div className="pointer-events-none absolute inset-0 hidden lg:block" aria-hidden="true">
+            <div className="h-full w-full bg-[url('/assets/aistudio/image_c8165af1.png')] bg-cover bg-center bg-no-repeat brightness-105 contrast-105 saturate-110" />
+            {/* Light directional left-edge fade only — keeps laptop, feature icons, and shop owner vivid */}
+            <div className="absolute inset-0 bg-gradient-to-r from-white/70 via-white/35 via-[32%] to-transparent" />
+            <div className="absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-white/30 to-transparent" />
+          </div>
+
+          <div className="relative z-10 mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8">
+            <div className="grid grid-cols-1 items-center lg:grid-cols-12">
+              <div className="lg:col-span-7 xl:col-span-6">
+                <div className="inline-flex items-center gap-2 rounded-full bg-[#FFF1F1] px-4 py-1.5 text-xs font-bold uppercase tracking-wider text-[#D90000]">
+                  <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Platform Capabilities</span>
+                </div>
+                <h1 className="mt-4 text-3xl font-extrabold tracking-tight text-[#151B2B] [text-wrap:balance] sm:text-5xl lg:leading-[1.08]">
+                  Powerful Features to <span className="text-[#D90000]">Supercharge Your Business</span>
+                </h1>
+                <p className="mt-5 max-w-xl text-base leading-relaxed text-[#334155] sm:text-lg">
+                  Everything you need to manage counter sales, inventory, customer debts, suppliers,
+                  daily expenses, staff permissions, and financial reports — online or offline.
+                </p>
+                <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:items-center">
+                  <Link
+                    to="/register"
+                    className="inline-flex h-12 items-center justify-center gap-2 rounded-xl bg-[#D90000] px-7 text-sm font-semibold text-white shadow-md shadow-[#D90000]/20 transition-colors hover:bg-[#B30000]"
+                  >
+                    Start Free Trial
+                    <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                  </Link>
+                  <Link
+                    to="/how-it-works"
+                    className="inline-flex h-12 items-center justify-center rounded-xl border-2 border-[#D90000] bg-white/95 px-6 text-sm font-semibold text-[#D90000] transition-colors hover:bg-[#FFF1F1]"
+                  >
+                    See How It Works
+                  </Link>
+                </div>
+              </div>
             </div>
-            <h1 className="mt-4 text-3xl font-extrabold tracking-tight text-[#151B2B] sm:text-5xl">
-              Powerful Features to <span className="text-[#D90000]">Supercharge Your Business</span>
-            </h1>
-            <p className="mx-auto mt-5 max-w-2xl text-base leading-relaxed text-[#4B5565] sm:text-lg">
-              Everything you need to manage counter sales, inventory, customer debts, suppliers,
-              daily expenses, staff permissions, and financial reports — online or offline.
-            </p>
-            <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
-              <Link
-                to="/register"
-                className="inline-flex h-12 items-center justify-center gap-2 rounded-xl bg-[#D90000] px-7 text-sm font-semibold text-white shadow-md shadow-[#D90000]/20 transition-colors hover:bg-[#B30000]"
-              >
-                Start Free Trial
-                <ArrowRight className="h-4 w-4" aria-hidden="true" />
-              </Link>
-              <Link
-                to="/how-it-works"
-                className="inline-flex h-12 items-center justify-center rounded-xl border border-[#D90000] bg-white px-6 text-sm font-semibold text-[#D90000] transition-colors hover:bg-[#FFF1F1]"
-              >
-                See How It Works
-              </Link>
+
+            {/* Mobile & tablet unobstructed bright showcase image */}
+            <div className="mt-10 overflow-hidden rounded-2xl border border-[#EAECF0] shadow-md lg:hidden">
+              <img
+                src="/assets/aistudio/image_c8165af1.png"
+                alt="Festola Business Hub POS, inventory, financial reports, and smiling business owner"
+                referrerPolicy="no-referrer"
+                className="aspect-[16/9] w-full object-cover object-[70%_center]"
+              />
             </div>
           </div>
         </section>

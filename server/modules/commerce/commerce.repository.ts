@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { formatMilliQty, parseSignedQtyToMilli } from '../../lib/money.ts';
 import type {
   ActiveDeviceLookup,
   AuditEventInput,
@@ -6,8 +7,12 @@ import type {
   BusinessDebtPaymentListItem,
   BusinessLocationRecord,
   BusinessTaxAndStockConfig,
+  CustomerDebtAdjustmentRecord,
   CustomerDebtPaymentRecord,
   CustomerRecord,
+  CustomerReminderRecord,
+  ExpenseAttachmentRecord,
+  ExpenseAttachmentSummary,
   ExpenseCategoryRecord,
   ExpenseRecord,
   NotificationRecord,
@@ -84,6 +89,7 @@ export interface CommerceTx {
         | 'barcode'
         | 'name'
         | 'unit'
+        | 'imageUrl'
         | 'sellingPrice'
         | 'costPrice'
         | 'weightedAvgCost'
@@ -109,6 +115,7 @@ export interface CommerceTx {
       to?: string;
     },
   ): Promise<PaginatedResult<StockMovementRecord>>;
+  getStockLedgerSumsByProduct(businessId: string): Promise<Map<string, string>>;
   insertRestockBatch(record: RestockBatchRecord): Promise<RestockBatchRecord>;
   listRestockBatches(
     businessId: string,
@@ -210,6 +217,27 @@ export interface CommerceTx {
     paymentId: string,
     patch: { reversalReason: string; reversedBy: string; reversedAt: string },
   ): Promise<CustomerDebtPaymentRecord | null>;
+  insertDebtAdjustment(record: CustomerDebtAdjustmentRecord): Promise<CustomerDebtAdjustmentRecord>;
+  getDebtAdjustmentById(
+    businessId: string,
+    customerId: string,
+    adjustmentId: string,
+  ): Promise<CustomerDebtAdjustmentRecord | null>;
+  listDebtAdjustmentsForCustomer(
+    businessId: string,
+    customerId: string,
+  ): Promise<CustomerDebtAdjustmentRecord[]>;
+  listBusinessDebtAdjustments(
+    businessId: string,
+    opts: { status?: 'posted' | 'reversed'; from?: string; to?: string },
+  ): Promise<CustomerDebtAdjustmentRecord[]>;
+  markDebtAdjustmentReversed(
+    businessId: string,
+    adjustmentId: string,
+    patch: { reversalReason: string; reversedBy: string; reversedAt: string },
+  ): Promise<CustomerDebtAdjustmentRecord | null>;
+  insertCustomerReminder(record: CustomerReminderRecord): Promise<CustomerReminderRecord>;
+  listCustomerReminders(businessId: string, customerId: string): Promise<CustomerReminderRecord[]>;
 
   // Expenses
   listExpenseCategories(businessId: string): Promise<ExpenseCategoryRecord[]>;
@@ -227,6 +255,7 @@ export interface CommerceTx {
     opts: {
       limit: number;
       offset: number;
+      search?: string;
       categoryId?: string;
       status?: 'posted' | 'reversed';
       paymentMethod?: 'cash' | 'transfer' | 'pos_card';
@@ -239,8 +268,23 @@ export interface CommerceTx {
   markExpenseReversed(
     businessId: string,
     expenseId: string,
-    patch: { reversalReason: string; reversedBy: string; reversedAt: string },
+    patch: {
+      reversalReason: string;
+      reversedBy: string;
+      reversedAt: string;
+      correctedByExpenseId?: string | null;
+    },
   ): Promise<ExpenseRecord | null>;
+  insertExpenseAttachment(record: ExpenseAttachmentRecord): Promise<ExpenseAttachmentRecord>;
+  getExpenseAttachmentById(
+    businessId: string,
+    attachmentId: string,
+  ): Promise<ExpenseAttachmentRecord | null>;
+  linkExpenseAttachment(
+    businessId: string,
+    attachmentId: string,
+    expenseId: string,
+  ): Promise<void>;
 
   // Billing & Subscriptions (D-01, D-07)
   listSubscriptionPlans(): Promise<SubscriptionPlanCatalogItem[]>;
@@ -296,8 +340,13 @@ export interface CommerceTx {
   ): Promise<NotificationRecord | null>;
   markAllNotificationsRead(businessId: string, recipientUserId: string): Promise<number>;
 
-  // Atomic Audit Event Writer
+  // Atomic Audit Event Writer & Entity Trail Reader
   recordAudit(event: AuditEventInput): Promise<AuditLogRecord>;
+  listEntityAuditLogs(
+    businessId: string,
+    entityType: string,
+    entityIds: string[],
+  ): Promise<AuditLogRecord[]>;
 }
 
 export interface CommerceRepository {
@@ -321,8 +370,11 @@ interface InMemoryStateSnapshot {
   receipts: Map<string, ReceiptRecord>;
   customers: Map<string, CustomerRecord>;
   debtPayments: Map<string, CustomerDebtPaymentRecord>;
+  debtAdjustments: Map<string, CustomerDebtAdjustmentRecord>;
+  customerReminders: Map<string, CustomerReminderRecord>;
   expenseCategories: Map<string, ExpenseCategoryRecord>;
   expenses: Map<string, ExpenseRecord>;
+  expenseAttachments: Map<string, ExpenseAttachmentRecord>;
   plans: Map<string, SubscriptionPlanCatalogItem>;
   invoices: Map<string, SubscriptionInvoiceRecord>;
   webhookEvents: Map<string, PaymentWebhookEventRecord>;
@@ -333,14 +385,43 @@ interface InMemoryStateSnapshot {
   usageOverrides: Map<string, SubscriptionUsageSummary>;
 }
 
+export interface SerializedCommerceState {
+  businessConfigs: Array<[string, BusinessTaxAndStockConfig]>;
+  locations: Array<[string, BusinessLocationRecord]>;
+  categories: Array<[string, ProductCategoryRecord]>;
+  products: Array<[string, ProductRecord]>;
+  movements: StockMovementRecord[];
+  restocks: Array<[string, RestockBatchRecord]>;
+  sequences: Array<[string, number]>;
+  sales: Array<[string, SaleRecord]>;
+  receipts: Array<[string, ReceiptRecord]>;
+  customers: Array<[string, CustomerRecord]>;
+  debtPayments: Array<[string, CustomerDebtPaymentRecord]>;
+  debtAdjustments?: Array<[string, CustomerDebtAdjustmentRecord]>;
+  customerReminders?: Array<[string, CustomerReminderRecord]>;
+  expenseCategories: Array<[string, ExpenseCategoryRecord]>;
+  expenses: Array<[string, ExpenseRecord]>;
+  expenseAttachments?: Array<[string, ExpenseAttachmentRecord]>;
+  plans: Array<[string, SubscriptionPlanCatalogItem]>;
+  invoices: Array<[string, SubscriptionInvoiceRecord]>;
+  webhookEvents: Array<[string, PaymentWebhookEventRecord]>;
+  devices: Array<[string, ActiveDeviceLookup]>;
+  syncConflicts: Array<[string, SyncConflictRecord]>;
+  notifications: Array<[string, NotificationRecord]>;
+  auditLogs: AuditLogRecord[];
+  usageOverrides: Array<[string, SubscriptionUsageSummary]>;
+}
+
 /**
- * Atomic transactional In-Memory CommerceRepository used in automated tests.
+ * Atomic transactional In-Memory CommerceRepository used in automated tests
+ * and local disk-persisted preview fallback when PostgreSQL is unreachable.
  * Deep-clones state before each transaction and restores the exact prior snapshot
  * on any thrown error, faithfully modeling PostgreSQL ROLLBACK atomicity.
  */
 export class InMemoryCommerceRepository implements CommerceRepository {
   private state: InMemoryStateSnapshot;
   private txChain: Promise<unknown> = Promise.resolve();
+  private onCommitHook?: () => void;
   public failAfterNextSaleInsert = false;
   public failOnNextReceiptInsert = false;
 
@@ -357,8 +438,11 @@ export class InMemoryCommerceRepository implements CommerceRepository {
       receipts: new Map(),
       customers: new Map(),
       debtPayments: new Map(),
+      debtAdjustments: new Map(),
+      customerReminders: new Map(),
       expenseCategories: new Map(),
       expenses: new Map(),
+      expenseAttachments: new Map(),
       plans: new Map([
         [
           'trial_14d',
@@ -386,9 +470,14 @@ export class InMemoryCommerceRepository implements CommerceRepository {
     };
   }
 
+  setOnCommit(hook: () => void): void {
+    this.onCommitHook = hook;
+  }
+
   seedBusinessConfig(config: BusinessTaxAndStockConfig): void {
     this.state.businessConfigs.set(config.businessId, structuredClone(config));
     const now = new Date().toISOString();
+    const existingLoc = this.state.locations.get(config.defaultLocationId);
     this.state.locations.set(config.defaultLocationId, {
       id: config.defaultLocationId,
       businessId: config.businessId,
@@ -397,21 +486,161 @@ export class InMemoryCommerceRepository implements CommerceRepository {
       phone: config.locationPhone,
       isDefault: true,
       isActive: true,
-      createdAt: now,
+      createdAt: existingLoc?.createdAt ?? now,
       updatedAt: now,
     });
+    this.onCommitHook?.();
+  }
+
+  updateBusinessConfig(
+    businessId: string,
+    patch: Partial<
+      Pick<
+        BusinessTaxAndStockConfig,
+        | 'businessName'
+        | 'taxEnabled'
+        | 'taxMode'
+        | 'taxRate'
+        | 'allowNegativeStock'
+        | 'receiptFooter'
+        | 'locationAddress'
+        | 'locationPhone'
+      >
+    >,
+  ): void {
+    const existing = this.state.businessConfigs.get(businessId);
+    if (!existing) return;
+    Object.assign(existing, patch);
+    this.onCommitHook?.();
   }
 
   seedPlan(plan: SubscriptionPlanCatalogItem): void {
     this.state.plans.set(plan.planCode, structuredClone(plan));
+    this.onCommitHook?.();
   }
 
   seedDevice(device: ActiveDeviceLookup): void {
     this.state.devices.set(device.id, structuredClone(device));
+    this.onCommitHook?.();
+  }
+
+  removeDevice(deviceId: string): void {
+    const existing = this.state.devices.get(deviceId);
+    if (existing) {
+      existing.status = 'revoked';
+      this.onCommitHook?.();
+    }
   }
 
   seedNotification(notification: NotificationRecord): void {
     this.state.notifications.set(notification.id, structuredClone(notification));
+    this.onCommitHook?.();
+  }
+
+  exportSerializedState(): SerializedCommerceState {
+    return {
+      businessConfigs: [...this.state.businessConfigs.entries()],
+      locations: [...this.state.locations.entries()],
+      categories: [...this.state.categories.entries()],
+      products: [...this.state.products.entries()],
+      movements: this.state.movements,
+      restocks: [...this.state.restocks.entries()],
+      sequences: [...this.state.sequences.entries()],
+      sales: [...this.state.sales.entries()],
+      receipts: [...this.state.receipts.entries()],
+      customers: [...this.state.customers.entries()],
+      debtPayments: [...this.state.debtPayments.entries()],
+      debtAdjustments: [...this.state.debtAdjustments.entries()],
+      customerReminders: [...this.state.customerReminders.entries()],
+      expenseCategories: [...this.state.expenseCategories.entries()],
+      expenses: [...this.state.expenses.entries()],
+      expenseAttachments: [...this.state.expenseAttachments.entries()],
+      plans: [...this.state.plans.entries()],
+      invoices: [...this.state.invoices.entries()],
+      webhookEvents: [...this.state.webhookEvents.entries()],
+      devices: [...this.state.devices.entries()],
+      syncConflicts: [...this.state.syncConflicts.entries()],
+      notifications: [...this.state.notifications.entries()],
+      auditLogs: this.state.auditLogs,
+      usageOverrides: [...this.state.usageOverrides.entries()],
+    };
+  }
+
+  importSerializedState(raw: Partial<SerializedCommerceState>): void {
+    if (Array.isArray(raw.businessConfigs)) {
+      this.state.businessConfigs = new Map(raw.businessConfigs);
+    }
+    if (Array.isArray(raw.locations)) {
+      this.state.locations = new Map(raw.locations);
+    }
+    if (Array.isArray(raw.categories)) {
+      this.state.categories = new Map(raw.categories);
+    }
+    if (Array.isArray(raw.products)) {
+      this.state.products = new Map(
+        raw.products.map(([id, prod]) => [id, { ...prod, imageUrl: prod.imageUrl ?? null }]),
+      );
+    }
+    if (Array.isArray(raw.movements)) {
+      this.state.movements = raw.movements;
+    }
+    if (Array.isArray(raw.restocks)) {
+      this.state.restocks = new Map(raw.restocks);
+    }
+    if (Array.isArray(raw.sequences)) {
+      this.state.sequences = new Map(raw.sequences);
+    }
+    if (Array.isArray(raw.sales)) {
+      this.state.sales = new Map(raw.sales);
+    }
+    if (Array.isArray(raw.receipts)) {
+      this.state.receipts = new Map(raw.receipts);
+    }
+    if (Array.isArray(raw.customers)) {
+      this.state.customers = new Map(raw.customers);
+    }
+    if (Array.isArray(raw.debtPayments)) {
+      this.state.debtPayments = new Map(raw.debtPayments);
+    }
+    if (Array.isArray(raw.debtAdjustments)) {
+      this.state.debtAdjustments = new Map(raw.debtAdjustments);
+    }
+    if (Array.isArray(raw.customerReminders)) {
+      this.state.customerReminders = new Map(raw.customerReminders);
+    }
+    if (Array.isArray(raw.expenseCategories)) {
+      this.state.expenseCategories = new Map(raw.expenseCategories);
+    }
+    if (Array.isArray(raw.expenses)) {
+      this.state.expenses = new Map(raw.expenses);
+    }
+    if (Array.isArray(raw.expenseAttachments)) {
+      this.state.expenseAttachments = new Map(raw.expenseAttachments);
+    }
+    if (Array.isArray(raw.plans) && raw.plans.length > 0) {
+      this.state.plans = new Map(raw.plans);
+    }
+    if (Array.isArray(raw.invoices)) {
+      this.state.invoices = new Map(raw.invoices);
+    }
+    if (Array.isArray(raw.webhookEvents)) {
+      this.state.webhookEvents = new Map(raw.webhookEvents);
+    }
+    if (Array.isArray(raw.devices)) {
+      this.state.devices = new Map(raw.devices);
+    }
+    if (Array.isArray(raw.syncConflicts)) {
+      this.state.syncConflicts = new Map(raw.syncConflicts);
+    }
+    if (Array.isArray(raw.notifications)) {
+      this.state.notifications = new Map(raw.notifications);
+    }
+    if (Array.isArray(raw.auditLogs)) {
+      this.state.auditLogs = raw.auditLogs;
+    }
+    if (Array.isArray(raw.usageOverrides)) {
+      this.state.usageOverrides = new Map(raw.usageOverrides);
+    }
   }
 
   getAuditLogs(businessId: string): AuditLogRecord[] {
@@ -588,6 +817,20 @@ export class InMemoryCommerceRepository implements CommerceRepository {
         };
       },
 
+      async getStockLedgerSumsByProduct(businessId) {
+        const totals = new Map<string, bigint>();
+        for (const m of draft.movements) {
+          if (m.businessId !== businessId) continue;
+          const prev = totals.get(m.productId) ?? 0n;
+          totals.set(m.productId, prev + parseSignedQtyToMilli(m.quantityDelta, 'quantityDelta'));
+        }
+        const formatted = new Map<string, string>();
+        for (const [productId, milli] of totals.entries()) {
+          formatted.set(productId, formatMilliQty(milli));
+        }
+        return formatted;
+      },
+
       async insertRestockBatch(record) {
         draft.restocks.set(record.id, structuredClone(record));
         return structuredClone(record);
@@ -715,7 +958,9 @@ export class InMemoryCommerceRepository implements CommerceRepository {
           const q = opts.search.toLowerCase();
           rows = rows.filter(
             (c) =>
-              c.fullName.toLowerCase().includes(q) || (c.phone ?? '').toLowerCase().includes(q),
+              c.fullName.toLowerCase().includes(q) ||
+              (c.phone ?? '').toLowerCase().includes(q) ||
+              (c.email ?? '').toLowerCase().includes(q),
           );
         }
         rows.sort((a, b) => a.fullName.localeCompare(b.fullName));
@@ -806,6 +1051,55 @@ export class InMemoryCommerceRepository implements CommerceRepository {
         return structuredClone(p);
       },
 
+      async insertDebtAdjustment(record) {
+        draft.debtAdjustments.set(record.id, structuredClone(record));
+        return structuredClone(record);
+      },
+
+      async getDebtAdjustmentById(businessId, customerId, adjustmentId) {
+        const a = draft.debtAdjustments.get(adjustmentId);
+        if (!a || a.businessId !== businessId || a.customerId !== customerId) return null;
+        return structuredClone(a);
+      },
+
+      async listDebtAdjustmentsForCustomer(businessId, customerId) {
+        return [...draft.debtAdjustments.values()]
+          .filter((a) => a.businessId === businessId && a.customerId === customerId)
+          .sort((a, b) => b.appliedAt.localeCompare(a.appliedAt))
+          .map((a) => structuredClone(a));
+      },
+
+      async listBusinessDebtAdjustments(businessId, opts) {
+        let rows = [...draft.debtAdjustments.values()].filter((a) => a.businessId === businessId);
+        if (opts.status) rows = rows.filter((a) => a.status === opts.status);
+        if (opts.from) rows = rows.filter((a) => a.appliedAt >= opts.from!);
+        if (opts.to) rows = rows.filter((a) => a.appliedAt <= opts.to!);
+        rows.sort((a, b) => b.appliedAt.localeCompare(a.appliedAt));
+        return rows.map((a) => structuredClone(a));
+      },
+
+      async markDebtAdjustmentReversed(businessId, adjustmentId, patch) {
+        const a = draft.debtAdjustments.get(adjustmentId);
+        if (!a || a.businessId !== businessId) return null;
+        a.status = 'reversed';
+        a.reversalReason = patch.reversalReason;
+        a.reversedBy = patch.reversedBy;
+        a.reversedAt = patch.reversedAt;
+        return structuredClone(a);
+      },
+
+      async insertCustomerReminder(record) {
+        draft.customerReminders.set(record.id, structuredClone(record));
+        return structuredClone(record);
+      },
+
+      async listCustomerReminders(businessId, customerId) {
+        return [...draft.customerReminders.values()]
+          .filter((r) => r.businessId === businessId && r.customerId === customerId)
+          .sort((a, b) => b.sentAt.localeCompare(a.sentAt))
+          .map((r) => structuredClone(r));
+      },
+
       async listExpenseCategories(businessId) {
         return [...draft.expenseCategories.values()]
           .filter((c) => c.businessId === businessId)
@@ -832,27 +1126,94 @@ export class InMemoryCommerceRepository implements CommerceRepository {
       },
 
       async listExpenses(businessId, opts) {
+        const toSummary = (att: ExpenseAttachmentRecord | undefined): ExpenseAttachmentSummary | null =>
+          att && att.businessId === businessId
+            ? {
+                id: att.id,
+                fileName: att.fileName,
+                mimeType: att.mimeType,
+                byteSize: att.byteSize,
+                sha256Checksum: att.sha256Checksum,
+                uploadedBy: att.uploadedBy,
+                createdAt: att.createdAt,
+              }
+            : null;
+
         let rows = [...draft.expenses.values()].filter((e) => e.businessId === businessId);
         if (opts.categoryId) rows = rows.filter((e) => e.categoryId === opts.categoryId);
         if (opts.status) rows = rows.filter((e) => e.status === opts.status);
         if (opts.paymentMethod) rows = rows.filter((e) => e.paymentMethod === opts.paymentMethod);
-        if (opts.from) rows = rows.filter((e) => e.createdAt >= opts.from!);
-        if (opts.to) rows = rows.filter((e) => e.createdAt <= opts.to!);
-        rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        if (opts.search && opts.search.trim()) {
+          const q = opts.search.trim().toLowerCase();
+          rows = rows.filter(
+            (e) =>
+              e.description.toLowerCase().includes(q) ||
+              (e.reversalReason?.toLowerCase().includes(q) ?? false),
+          );
+        }
+        if (opts.from) {
+          const fromDate = opts.from.slice(0, 10);
+          rows = rows.filter((e) => e.incurredOn.slice(0, 10) >= fromDate);
+        }
+        if (opts.to) {
+          const toDate = opts.to.slice(0, 10);
+          rows = rows.filter((e) => e.incurredOn.slice(0, 10) <= toDate);
+        }
+        rows.sort((a, b) => {
+          const dCmp = b.incurredOn.localeCompare(a.incurredOn);
+          if (dCmp !== 0) return dCmp;
+          return b.createdAt.localeCompare(a.createdAt);
+        });
         return {
           total: rows.length,
-          items: rows.slice(opts.offset, opts.offset + opts.limit).map((r) => structuredClone(r)),
+          items: rows.slice(opts.offset, opts.offset + opts.limit).map((r) => ({
+            ...structuredClone(r),
+            attachment: r.attachmentId ? toSummary(draft.expenseAttachments.get(r.attachmentId)) : null,
+          })),
         };
       },
 
       async getExpenseById(businessId, expenseId) {
         const e = draft.expenses.get(expenseId);
-        return e && e.businessId === businessId ? structuredClone(e) : null;
+        if (!e || e.businessId !== businessId) return null;
+        const att = e.attachmentId ? draft.expenseAttachments.get(e.attachmentId) : undefined;
+        return {
+          ...structuredClone(e),
+          attachment:
+            att && att.businessId === businessId
+              ? {
+                  id: att.id,
+                  fileName: att.fileName,
+                  mimeType: att.mimeType,
+                  byteSize: att.byteSize,
+                  sha256Checksum: att.sha256Checksum,
+                  uploadedBy: att.uploadedBy,
+                  createdAt: att.createdAt,
+                }
+              : null,
+        };
       },
 
       async insertExpense(record) {
         draft.expenses.set(record.id, structuredClone(record));
-        return structuredClone(record);
+        const att = record.attachmentId
+          ? draft.expenseAttachments.get(record.attachmentId)
+          : undefined;
+        return {
+          ...structuredClone(record),
+          attachment:
+            att && att.businessId === record.businessId
+              ? {
+                  id: att.id,
+                  fileName: att.fileName,
+                  mimeType: att.mimeType,
+                  byteSize: att.byteSize,
+                  sha256Checksum: att.sha256Checksum,
+                  uploadedBy: att.uploadedBy,
+                  createdAt: att.createdAt,
+                }
+              : null,
+        };
       },
 
       async markExpenseReversed(businessId, expenseId, patch) {
@@ -862,7 +1223,27 @@ export class InMemoryCommerceRepository implements CommerceRepository {
         e.reversalReason = patch.reversalReason;
         e.reversedBy = patch.reversedBy;
         e.reversedAt = patch.reversedAt;
+        if (patch.correctedByExpenseId !== undefined) {
+          e.correctedByExpenseId = patch.correctedByExpenseId;
+        }
         return structuredClone(e);
+      },
+
+      async insertExpenseAttachment(record) {
+        draft.expenseAttachments.set(record.id, structuredClone(record));
+        return structuredClone(record);
+      },
+
+      async getExpenseAttachmentById(businessId, attachmentId) {
+        const att = draft.expenseAttachments.get(attachmentId);
+        return att && att.businessId === businessId ? structuredClone(att) : null;
+      },
+
+      async linkExpenseAttachment(businessId, attachmentId, expenseId) {
+        const att = draft.expenseAttachments.get(attachmentId);
+        if (att && att.businessId === businessId) {
+          att.expenseId = expenseId;
+        }
       },
 
       async listSubscriptionPlans() {
@@ -1058,6 +1439,20 @@ export class InMemoryCommerceRepository implements CommerceRepository {
         draft.auditLogs.unshift(record);
         return structuredClone(record);
       },
+
+      async listEntityAuditLogs(businessId, entityType, entityIds) {
+        const idSet = new Set(entityIds);
+        return draft.auditLogs
+          .filter(
+            (l) =>
+              l.businessId === businessId &&
+              l.entityType === entityType &&
+              l.entityId !== null &&
+              idSet.has(l.entityId),
+          )
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+          .map((l) => structuredClone(l));
+      },
     };
   }
 
@@ -1066,6 +1461,7 @@ export class InMemoryCommerceRepository implements CommerceRepository {
       const draft = structuredClone(this.state);
       const result = await fn(this.createTx(draft));
       this.state = draft;
+      this.onCommitHook?.();
       return result;
     };
     const next = this.txChain.catch(() => undefined).then(run);

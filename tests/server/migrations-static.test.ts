@@ -26,6 +26,7 @@ const m0010 = readMigration('0010_notifications_attachments_and_audit_indexes.sq
 const m0011 = readMigration('0011_domain_rls_immutability_and_triggers.sql');
 const m0012 = readMigration('0012_release2_reserved_tables.sql');
 const m0013 = readMigration('0013_auth_rls_storage_and_platform_admin.sql');
+const m0014 = readMigration('0014_approved_staff_role_matrix_and_overrides.sql');
 
 describe('P-02b PostgreSQL Migration Security & Scope Invariants', () => {
   const p02bTenantTables = [
@@ -84,6 +85,7 @@ describe('Stage 06 Full PostgreSQL Schema, RLS, Financial Immutability & Rollbac
     '0011_domain_rls_immutability_and_triggers.sql',
     '0012_release2_reserved_tables.sql',
     '0013_auth_rls_storage_and_platform_admin.sql',
+    '0014_approved_staff_role_matrix_and_overrides.sql',
   ];
 
   const stage06MvpTenantTables = [
@@ -126,7 +128,7 @@ describe('Stage 06 Full PostgreSQL Schema, RLS, Financial Immutability & Rollbac
     'cash_register_sessions',
   ];
 
-  it('maintains exact sequential migration order from 0000 through 0013 with transactional BEGIN/COMMIT blocks', () => {
+  it('maintains exact sequential migration order from 0000 through 0014 with transactional BEGIN/COMMIT blocks', () => {
     const actualFiles = readdirSync(migrationsDir)
       .filter((name) => name.endsWith('.sql'))
       .sort();
@@ -144,6 +146,7 @@ describe('Stage 06 Full PostgreSQL Schema, RLS, Financial Immutability & Rollbac
       m0011,
       m0012,
       m0013,
+      m0014,
     ]) {
       expect(sql).toContain('BEGIN;');
       expect(sql).toContain('COMMIT;');
@@ -256,5 +259,28 @@ describe('Stage 07 Membership-Aware RLS, Storage Isolation & Platform Admin Audi
     expect(stage07VerifySql).toContain('SET LOCAL ROLE festola_rls_test_role;');
     expect(stage07VerifySql).toContain('platform_admin_audit_logs');
     expect(stage07VerifySql).toContain('42501');
+  });
+});
+
+describe('Approved 5-Role Staff Matrix, Permission Overrides & Anti-Escalation SQL Invariants (0014)', () => {
+  it('seeds all 5 approved business roles while excluding platform admin roles from business memberships', () => {
+    expect(m0014).toContain("'owner'");
+    expect(m0014).toContain("'manager'");
+    expect(m0014).toContain("'cashier'");
+    expect(m0014).toContain("'inventory_officer'");
+    expect(m0014).toContain("'finance_officer'");
+    expect(m0014).not.toContain("'super_admin'");
+    expect(m0014).not.toContain("'support_readonly'");
+  });
+
+  it('creates staff_permission_overrides with FORCE RLS and PostgreSQL anti-escalation triggers', () => {
+    expect(m0014).toContain('CREATE TABLE IF NOT EXISTS public.staff_permission_overrides');
+    expect(m0014).toContain('ALTER TABLE public.staff_permission_overrides ENABLE ROW LEVEL SECURITY;');
+    expect(m0014).toContain('ALTER TABLE public.staff_permission_overrides FORCE ROW LEVEL SECURITY;');
+    expect(m0014).toContain('CREATE OR REPLACE FUNCTION public.actor_has_permission(');
+    expect(m0014).toContain('trg_guard_staff_permission_override');
+    expect(m0014).toContain('trg_guard_membership_privilege_escalation');
+    expect(m0014).toContain('is_owner_ceiling');
+    expect(m0014).toContain('42501');
   });
 });

@@ -12,6 +12,7 @@ import {
 import { FormField, Input, Select } from '../../components/ui/FormControls';
 import { useToast } from '../../components/ui/ToastProvider';
 import { useAuth } from '../../contexts/AuthContext';
+import { useOfflineSync } from '../../contexts/OfflineSyncContext';
 import { useOnlineStatus } from '../../hooks/useOnlineStatus';
 import {
   createSale,
@@ -26,12 +27,17 @@ import { getFriendlyApiError } from '../../lib/error-messages';
 import { formatMoney, formatQty, generateUuid } from '../../lib/format';
 import { fetchCurrentBusiness, type BusinessDetails } from '../../lib/identity-api';
 import {
-  enqueueOfflineSale,
+  applyLocalCatalogStockDelta,
+  enqueueDexieOperation,
+  generateOperationUuid,
+  loadPartitionCatalogCache,
+  nextDexieOfflineReceiptNumber,
+} from '../../lib/offline-db';
+import {
   getRegisteredLocalDevice,
   loadOfflineBootstrapCache,
-  nextOfflineReceiptNumber,
 } from '../../lib/offline-store';
-import { canRoleAccess } from '../../lib/permissions';
+import { canMembershipAccess } from '../../lib/permissions';
 import { emitWorkspaceEvent } from '../../lib/workspace-events';
 
 interface CartLine {
@@ -55,13 +61,16 @@ interface TenderLine {
  * - Authoritative server totals, WAC COGS snapshots, and immutable receipts (D-05, D-13, D-14)
  */
 export default function PosPage() {
-  const { accessToken, activeMembership, tenantEpoch } = useAuth();
+  const { accessToken, profile, activeMembership, tenantEpoch } = useAuth();
   const isOnline = useOnlineStatus();
+  const { activeDevice, grantStatus, refreshLocalState } = useOfflineSync();
   const { pushToast } = useToast();
 
-  const role = activeMembership?.role ?? 'cashier';
-  const canApplyDiscount = canRoleAccess(role, 'sales.apply_discount');
-  const canOverrideCreditLimit = canRoleAccess(role, 'sales.authorize_credit_override');
+  const canApplyDiscount = canMembershipAccess(activeMembership, 'sales.apply_discount');
+  const canOverrideCreditLimit = canMembershipAccess(
+    activeMembership,
+    'sales.authorize_credit_override',
+  );
   const isReadOnly =
     activeMembership?.subscriptionStatus === 'read_only' ||
     activeMembership?.subscriptionStatus === 'cancelled';
@@ -106,17 +115,36 @@ export default function PosPage() {
   }, [accessToken, activeMembership, isOnline]);
 
   useEffect(() => {
-    if (!accessToken || !activeMembership) return;
+    if (!activeMembership) return;
     let cancelled = false;
 
-    if (!isOnline) {
+    const loadOfflineCatalog = async () => {
+      const userId = profile?.id ?? activeMembership.userId;
+      const deviceId =
+        activeDevice?.deviceId ?? getRegisteredLocalDevice(activeMembership.businessId)?.deviceId;
+      if (deviceId) {
+        const dexieCache = await loadPartitionCatalogCache(
+          activeMembership.businessId,
+          userId,
+          deviceId,
+        );
+        if (dexieCache && !cancelled) {
+          setProducts(dexieCache.products);
+          setCustomers(dexieCache.customers);
+          setLoading(false);
+          return;
+        }
+      }
       const cached = loadOfflineBootstrapCache(activeMembership.businessId);
-      void Promise.resolve().then(() => {
-        if (cancelled) return;
+      if (!cancelled) {
         setProducts(cached?.products ?? []);
         setCustomers(cached?.customers ?? []);
         setLoading(false);
-      });
+      }
+    };
+
+    if (!isOnline || !accessToken) {
+      void loadOfflineCatalog();
       return () => {
         cancelled = true;
       };
@@ -130,23 +158,22 @@ export default function PosPage() {
       if (cancelled) return;
       if (prodRes.success && prodRes.data) {
         setProducts(prodRes.data.products);
+        if (custRes.success && custRes.data) {
+          setCustomers(custRes.data.customers);
+        }
+        if (bizRes.success && bizRes.data?.business) {
+          setBusiness(bizRes.data.business);
+        }
+        setLoading(false);
       } else {
-        const cached = loadOfflineBootstrapCache(activeMembership.businessId);
-        if (cached) setProducts(cached.products);
+        void loadOfflineCatalog();
       }
-      if (custRes.success && custRes.data) {
-        setCustomers(custRes.data.customers);
-      }
-      if (bizRes.success && bizRes.data?.business) {
-        setBusiness(bizRes.data.business);
-      }
-      setLoading(false);
     });
 
     return () => {
       cancelled = true;
     };
-  }, [accessToken, activeMembership, isOnline, tenantEpoch]);
+  }, [accessToken, profile, activeMembership, activeDevice, isOnline, tenantEpoch]);
 
   // Quick `/` shortcut to focus barcode/product search
   useEffect(() => {
@@ -409,7 +436,8 @@ export default function PosPage() {
   };
 
   const handleCompleteSale = async () => {
-    if (!accessToken || !activeMembership || submitting) return;
+    if (!activeMembership || submitting) return;
+    if (isOnline && !accessToken) return;
     setCheckoutError(null);
 
     if (cart.length === 0) {
@@ -465,9 +493,23 @@ export default function PosPage() {
       referenceNote: t.referenceNote,
     }));
 
-    // Offline queueing path (D-05, D-09, D-14 itemized offline receipt preview)
+    // Offline queueing path: durable Dexie IndexedDB queue + local receipt (approved cash sales only)
     if (!isOnline) {
-      const localDevice = getRegisteredLocalDevice(activeMembership.businessId);
+      if (grantStatus === 'revoked') {
+        setCheckoutError(
+          'This device has been revoked by an administrator. Offline sales are blocked; reconnect and authorize a new device.',
+        );
+        return;
+      }
+      if (grantStatus === 'expired') {
+        setCheckoutError(
+          'Your 7-day offline device authorization has expired. Reconnect to the internet and re-verify this device before recording new offline sales.',
+        );
+        return;
+      }
+
+      const localDevice =
+        activeDevice ?? getRegisteredLocalDevice(activeMembership.businessId);
       if (!localDevice) {
         setCheckoutError(
           'You are offline and this browser is not linked to a registered offline device yet. Register this device in Offline Devices while online.',
@@ -475,34 +517,107 @@ export default function PosPage() {
         return;
       }
 
+      // Security & policy invariant: only approved cash sales are allowed offline (no unverified transfers/cards/credit, no raw payment credentials)
+      if (effectiveTenders.some((t) => t.method !== 'cash')) {
+        setCheckoutError(
+          'Offline mode only supports approved Cash sales. Bank transfers, POS cards, and live credit checks require an active internet connection.',
+        );
+        return;
+      }
+
       const nowIso = new Date().toISOString();
-      const offNumber = nextOfflineReceiptNumber(
+      const userId = profile?.id ?? activeMembership.userId;
+      const offNumber = await nextDexieOfflineReceiptNumber(
         activeMembership.businessId,
+        localDevice.deviceId,
         localDevice.deviceCode,
       );
-      enqueueOfflineSale(activeMembership.businessId, {
-        clientOperationUuid: clientSaleUuid,
-        occurredAt: nowIso,
-        offlineReceiptNumber: offNumber,
+      const idempotencyKey = generateOperationUuid();
+      const itemSummary = cart.map((c) => `${c.quantity}× ${c.product.name}`).join(', ');
+
+      await enqueueDexieOperation({
+        businessId: activeMembership.businessId,
+        userId,
         deviceId: localDevice.deviceId,
-        estimatedTotal: pricing.estimatedTotal.toFixed(2),
-        itemSummary: cart.map((c) => `${c.quantity}× ${c.product.name}`).join(', '),
+        operationType: 'offline_sale',
+        clientOperationUuid: clientSaleUuid,
+        idempotencyKey,
+        occurredAt: nowIso,
+        summaryTitle: `Offline Cash Sale · ${offNumber}`,
+        summaryDetail: itemSummary,
+        amount: pricing.estimatedTotal.toFixed(2),
+        offlineReceiptNumber: offNumber,
         payload: {
-          clientSaleUuid,
-          customerId: customerId || null,
-          deviceId: localDevice.deviceId,
+          clientOperationUuid: clientSaleUuid,
+          idempotencyKey,
+          operationType: 'offline_sale',
+          occurredAt: nowIso,
+          payload: {
+            clientSaleUuid,
+            customerId: customerId || null,
+            deviceId: localDevice.deviceId,
+            offlineReceiptNumber: offNumber,
+            notes: notes.trim() || null,
+            items: itemsPayload,
+            payments: paymentsPayload.map((p) => ({
+              method: 'cash' as const,
+              amount: p.amount,
+              referenceNote: null,
+            })),
+          },
+        },
+        localReceipt: {
           offlineReceiptNumber: offNumber,
-          notes: notes.trim() || null,
-          items: itemsPayload,
-          payments: paymentsPayload,
+          businessId: activeMembership.businessId,
+          userId,
+          deviceId: localDevice.deviceId,
+          businessName: activeMembership.businessName,
+          currencyCode,
+          cashierName: profile?.fullName ?? 'Cashier',
+          customerName: selectedCustomer?.fullName ?? null,
+          occurredAt: nowIso,
+          items: cart.map((line) => {
+            const lineNet = Math.max(
+              0,
+              Number(line.product.sellingPrice) * line.quantity -
+                (canApplyDiscount ? line.discountAmount : 0),
+            );
+            return {
+              productId: line.product.id,
+              productName: line.product.name,
+              quantity: line.quantity.toFixed(3),
+              unitPrice: line.product.sellingPrice,
+              discountAmount: (canApplyDiscount ? line.discountAmount : 0).toFixed(2),
+              lineTotal: lineNet.toFixed(2),
+            };
+          }),
+          subtotalAmount: pricing.grossSubtotal.toFixed(2),
+          taxAmount: pricing.estimatedTax.toFixed(2),
+          totalAmount: pricing.estimatedTotal.toFixed(2),
+          cashTendered: (cashReceivedNum > 0 ? cashReceivedNum : pricing.estimatedTotal).toFixed(2),
+          changeDue: changeDue.toFixed(2),
+          receiptFooter: business?.receiptFooter ?? null,
         },
       });
 
+      // Immediately update local cached catalog stock preview in IndexedDB & state
+      await applyLocalCatalogStockDelta(
+        activeMembership.businessId,
+        userId,
+        localDevice.deviceId,
+        cart.map((c) => ({ productId: c.product.id, quantityDelta: -c.quantity })),
+      );
+      setProducts((prev) =>
+        prev.map((p) => {
+          const line = cart.find((c) => c.product.id === p.id);
+          if (!line) return p;
+          return { ...p, onHand: (Number(p.onHand) - line.quantity).toFixed(3) };
+        }),
+      );
+      void refreshLocalState();
+
       const paidAmount = effectiveTenders
         .filter((t) => t.method !== 'credit')
-        .reduce((s, t) => s + t.amount, 0);
-      const creditAmount = effectiveTenders
-        .filter((t) => t.method === 'credit')
         .reduce((s, t) => s + t.amount, 0);
 
       const offlinePreviewSale: SaleRecord = {
@@ -514,7 +629,7 @@ export default function PosPage() {
         clientSaleUuid,
         saleNumber: offNumber,
         status: 'completed',
-        paymentStatus: creditAmount > 0 ? (paidAmount > 0 ? 'partial' : 'unpaid') : 'paid',
+        paymentStatus: 'paid',
         subtotalAmount: pricing.grossSubtotal.toFixed(2),
         discountAmount: pricing.totalDiscount.toFixed(2),
         taxEnabledSnapshot: taxEnabled,
@@ -523,8 +638,8 @@ export default function PosPage() {
         taxAmount: pricing.estimatedTax.toFixed(2),
         totalAmount: pricing.estimatedTotal.toFixed(2),
         amountPaid: paidAmount.toFixed(2),
-        creditAmount: creditAmount.toFixed(2),
-        creditRemaining: creditAmount.toFixed(2),
+        creditAmount: '0.00',
+        creditRemaining: '0.00',
         notes: notes.trim() || null,
         soldBy: activeMembership.userId,
         soldAt: nowIso,
@@ -552,9 +667,9 @@ export default function PosPage() {
         }),
         payments: effectiveTenders.map((t, index) => ({
           id: `offline-pay-${index}`,
-          method: t.method,
+          method: 'cash',
           amount: t.amount.toFixed(2),
-          referenceNote: t.referenceNote,
+          referenceNote: null,
           createdAt: nowIso,
         })),
         receipt: null,
@@ -569,7 +684,12 @@ export default function PosPage() {
       setCashReceived('');
       setTenders([{ method: 'cash', amount: '', referenceNote: '' }]);
       setNotes('');
-      pushToast(`Offline sale queued (${offNumber}). Sync when back online.`, 'info');
+      pushToast(`Offline cash sale saved locally (${offNumber}). Pending sync.`, 'info');
+      return;
+    }
+
+    if (!accessToken) {
+      setCheckoutError('Sign in online to complete online checkout.');
       return;
     }
 
@@ -924,29 +1044,38 @@ export default function PosPage() {
 
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
-                  <p className="text-xs font-semibold text-[#18181B]">Payment Tender(s)</p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      invalidateCheckoutAttempt();
-                      setTenders((prev) => [
-                        ...prev,
-                        {
-                          method: 'transfer',
-                          amount:
-                            splitRemaining > 0 && prev.length === 1
-                              ? ''
-                              : splitRemaining > 0
-                                ? splitRemaining.toFixed(2)
-                                : '',
-                          referenceNote: '',
-                        },
-                      ]);
-                    }}
-                    className="text-xs font-medium text-[#991B1B] hover:underline"
-                  >
-                    + Split payment
-                  </button>
+                  <p className="text-xs font-semibold text-[#18181B]">
+                    Payment Tender(s)
+                    {!isOnline && (
+                      <span className="ml-1.5 font-normal text-[#92400E]">
+                        (Approved cash sales only offline)
+                      </span>
+                    )}
+                  </p>
+                  {isOnline && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        invalidateCheckoutAttempt();
+                        setTenders((prev) => [
+                          ...prev,
+                          {
+                            method: 'transfer',
+                            amount:
+                              splitRemaining > 0 && prev.length === 1
+                                ? ''
+                                : splitRemaining > 0
+                                  ? splitRemaining.toFixed(2)
+                                  : '',
+                            referenceNote: '',
+                          },
+                        ]);
+                      }}
+                      className="text-xs font-medium text-[#991B1B] hover:underline"
+                    >
+                      + Split payment
+                    </button>
+                  )}
                 </div>
 
                 {tenders.map((t, idx) => (
@@ -954,7 +1083,7 @@ export default function PosPage() {
                     <div className="flex items-center gap-2">
                       <Select
                         aria-label={`Payment method ${idx + 1}`}
-                        value={t.method}
+                        value={isOnline ? t.method : 'cash'}
                         onChange={(e) => {
                           invalidateCheckoutAttempt();
                           setTenders((prev) =>
@@ -965,9 +1094,15 @@ export default function PosPage() {
                         }}
                       >
                         <option value="cash">Cash</option>
-                        <option value="transfer">Bank Transfer</option>
-                        <option value="pos_card">POS Card</option>
-                        <option value="credit">Authorized Credit</option>
+                        <option value="transfer" disabled={!isOnline}>
+                          Bank Transfer{!isOnline ? ' (Requires internet)' : ''}
+                        </option>
+                        <option value="pos_card" disabled={!isOnline}>
+                          POS Card{!isOnline ? ' (Requires internet)' : ''}
+                        </option>
+                        <option value="credit" disabled={!isOnline}>
+                          Authorized Credit{!isOnline ? ' (Requires internet)' : ''}
+                        </option>
                       </Select>
                       <Input
                         type="number"
@@ -1115,12 +1250,16 @@ export default function PosPage() {
               <Button
                 variant="primary"
                 fullWidth
-                disabled={isReadOnly || cart.length === 0}
+                disabled={
+                  isReadOnly ||
+                  cart.length === 0 ||
+                  (!isOnline && (grantStatus === 'revoked' || grantStatus === 'expired'))
+                }
                 loading={submitting}
                 loadingLabel="Committing sale..."
                 onClick={() => void handleCompleteSale()}
               >
-                {isOnline ? 'Complete Sale & Issue Receipt' : 'Queue Offline Sale'}
+                {isOnline ? 'Complete Sale & Issue Receipt' : 'Save Offline Cash Sale & Issue Local Receipt'}
               </Button>
             </div>
           </Card>

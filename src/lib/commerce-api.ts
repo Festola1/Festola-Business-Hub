@@ -23,6 +23,7 @@ export interface ProductItem {
   barcode: string | null;
   name: string;
   unit: string;
+  imageUrl?: string | null;
   sellingPrice: string;
   costPrice?: string; // omitted for cashiers by server (D-09)
   weightedAvgCost?: string; // omitted for cashiers by server (D-09)
@@ -79,6 +80,58 @@ export interface RestockBatch {
   receivedBy: string;
   receivedAt: string;
   items: RestockBatchItem[];
+}
+
+export interface StockCountLineResult {
+  productId: string;
+  productName: string;
+  sku: string | null;
+  systemQuantity: string;
+  countedQuantity: string;
+  varianceQuantity: string;
+  unitCostSnapshot: string;
+  varianceValue: string;
+  movementId: string | null;
+  movementType: 'adjustment_in' | 'adjustment_out' | null;
+}
+
+export interface StockCountResult {
+  countId: string;
+  reason: string;
+  countedBy: string;
+  countedAt: string;
+  totalItemsCounted: number;
+  adjustedItemCount: number;
+  netVarianceValue: string;
+  items: StockCountLineResult[];
+}
+
+export interface InventoryReconciliationItem {
+  productId: string;
+  name: string;
+  sku: string | null;
+  unit: string;
+  isActive: boolean;
+  onHand: string;
+  ledgerSum: string;
+  discrepancy: string;
+  isReconciled: boolean;
+  reorderLevel: string;
+  isLowStock: boolean;
+  weightedAvgCost: string;
+  valuationValue: string;
+}
+
+export interface InventoryReconciliationReport {
+  reconciled: boolean;
+  checkedAt: string;
+  totalProducts: number;
+  activeProducts: number;
+  reconciledProducts: number;
+  discrepancyCount: number;
+  lowStockCount: number;
+  totalValuation: string;
+  items: InventoryReconciliationItem[];
 }
 
 export type TenderMethod = 'cash' | 'transfer' | 'pos_card' | 'credit';
@@ -200,6 +253,16 @@ export interface CustomerItem {
   updatedAt: string;
 }
 
+export interface DebtAllocationItem {
+  id: string;
+  debtPaymentId?: string;
+  adjustmentId?: string;
+  saleId: string;
+  saleNumber?: string;
+  allocatedAmount: string;
+  createdAt: string;
+}
+
 export interface DebtPaymentRecord {
   id: string;
   customerId: string;
@@ -209,6 +272,7 @@ export interface DebtPaymentRecord {
   status: 'posted' | 'reversed';
   reversalReason: string | null;
   paidAt: string;
+  allocations?: DebtAllocationItem[];
   receipt: ReceiptRecord | null;
 }
 
@@ -216,10 +280,113 @@ export interface BusinessDebtPaymentItem extends DebtPaymentRecord {
   customerName: string;
 }
 
+export type CustomerDebtAdjustmentType =
+  | 'credit_note'
+  | 'write_off'
+  | 'goodwill_credit'
+  | 'dispute_adjustment';
+
+export interface CustomerDebtAdjustmentItem {
+  id: string;
+  customerId: string;
+  adjustmentType: CustomerDebtAdjustmentType;
+  amount: string;
+  reason: string;
+  referenceNote: string | null;
+  status: 'posted' | 'reversed';
+  reversalReason: string | null;
+  authorizedBy: string;
+  appliedAt: string;
+  allocations: DebtAllocationItem[];
+}
+
+export type CustomerReminderChannel = 'whatsapp' | 'sms' | 'email' | 'in_app';
+
+export interface CustomerReminderItem {
+  id: string;
+  customerId: string;
+  channel: CustomerReminderChannel;
+  recipientContact: string | null;
+  outstandingSnapshot: string;
+  openInvoiceCount: number;
+  messageText: string;
+  dueNote: string | null;
+  sentBy: string;
+  sentAt: string;
+}
+
+export interface CustomerLedgerReconciliation {
+  totalCreditSales: string;
+  totalReturnDebtReductions: string;
+  totalPostedRepayments: string;
+  totalApprovedCredits: string;
+  computedLedgerBalance: string;
+  recordedCustomerBalance: string;
+  sumOpenInvoices: string;
+  isReconciled: boolean;
+}
+
+export interface CustomerStatementEntry {
+  id: string;
+  entryType:
+    | 'credit_sale'
+    | 'cash_sale'
+    | 'sale_return_credit_reduction'
+    | 'debt_payment'
+    | 'debt_payment_reversal'
+    | 'debt_adjustment'
+    | 'debt_adjustment_reversal';
+  occurredAt: string;
+  referenceNumber: string;
+  description: string;
+  debit: string;
+  credit: string;
+  runningBalance: string;
+  affectsDebt: boolean;
+  saleTotalAmount?: string;
+  method?: string;
+  status?: string;
+  allocations?: Array<{ saleId: string; saleNumber: string; allocatedAmount: string }>;
+}
+
+export interface CustomerStatementReport {
+  businessName: string;
+  currencyCode: string;
+  generatedAt: string;
+  from: string | null;
+  to: string | null;
+  customer: CustomerItem;
+  openingBalance: string;
+  closingBalance: string;
+  totalDebitsInPeriod: string;
+  totalCreditsInPeriod: string;
+  reconciliation: CustomerLedgerReconciliation;
+  openCreditSales: Array<{
+    saleId: string;
+    saleNumber: string;
+    soldAt: string;
+    totalAmount: string;
+    creditAmount: string;
+    creditRemaining: string;
+    paymentStatus: SalePaymentStatus;
+  }>;
+  entries: CustomerStatementEntry[];
+}
+
 export interface ExpenseCategory {
   id: string;
   name: string;
   isActive: boolean;
+  createdAt: string;
+}
+
+export interface ExpenseAttachmentSummary {
+  id: string;
+  fileName: string;
+  mimeType: 'application/pdf' | 'image/jpeg' | 'image/png';
+  byteSize: number;
+  sha256Checksum: string;
+  uploadedBy: string;
   createdAt: string;
 }
 
@@ -230,22 +397,52 @@ export interface ExpenseItem {
   paymentMethod: 'cash' | 'transfer' | 'pos_card';
   description: string;
   incurredOn: string;
+  attachmentId?: string | null;
+  attachment?: ExpenseAttachmentSummary | null;
   status: 'posted' | 'reversed';
   reversalReason: string | null;
+  reversedBy?: string | null;
+  reversedAt?: string | null;
+  correctedFromExpenseId?: string | null;
+  correctedByExpenseId?: string | null;
+  recordedBy?: string;
   createdAt: string;
+}
+
+export interface ExpenseAuditEntry {
+  id: string;
+  businessId: string;
+  actorUserId: string | null;
+  actorRole: string | null;
+  action: string;
+  entityType: string;
+  entityId: string | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface ExpenseAuditResponse {
+  expense: ExpenseItem;
+  correctedFromExpense: ExpenseItem | null;
+  correctedByExpense: ExpenseItem | null;
+  auditLogs: ExpenseAuditEntry[];
 }
 
 export interface FinancialSummaryReport {
   salesCount: number;
   grossSales: string;
+  discounts?: string;
   returnsAndVoids: string;
   netSales: string;
   cashCollectedOnSales: string;
+  debtRepaymentsCollected?: string;
+  approvedCreditAdjustments?: string;
   creditExtended: string;
   taxCollected: string;
   cogs: string;
   grossProfit: string;
   operatingExpenses: string;
+  otherRecognizedCosts?: string;
   netOperatingProfit: string;
   outstandingReceivables: string;
 }
@@ -318,11 +515,102 @@ export interface SyncConflictItem {
   createdAt: string;
 }
 
+export type ExpenseCategoryItem = ExpenseCategory;
+
 export interface SyncBootstrapPayload {
   syncCursor: string;
+  device?: {
+    id: string;
+    deviceCode: string;
+    status: 'active' | 'revoked';
+    offlineExpiresAt: string;
+  };
   business: Record<string, unknown> | null;
   products: ProductItem[];
   customers: CustomerItem[];
+  expenseCategories?: ExpenseCategoryItem[];
+}
+
+export type ClientSyncOperationPayload =
+  | {
+      operationType: 'offline_sale';
+      clientOperationUuid: string;
+      idempotencyKey?: string;
+      occurredAt: string;
+      payload: {
+        clientSaleUuid: string;
+        customerId?: string | null;
+        deviceId: string;
+        offlineReceiptNumber: string;
+        notes?: string | null;
+        items: Array<{ productId: string; quantity: string; discountAmount: string }>;
+        payments: Array<{ method: TenderMethod; amount: string; referenceNote?: string | null }>;
+      };
+    }
+  | {
+      operationType: 'offline_expense';
+      clientOperationUuid: string;
+      idempotencyKey?: string;
+      occurredAt: string;
+      payload: {
+        categoryId: string;
+        amount: string;
+        paymentMethod: 'cash' | 'transfer' | 'pos_card';
+        description: string;
+        incurredOn: string;
+        attachmentId?: null;
+      };
+    }
+  | {
+      operationType: 'offline_debt_payment';
+      clientOperationUuid: string;
+      idempotencyKey?: string;
+      occurredAt: string;
+      customerId: string;
+      payload: {
+        amount: string;
+        method: 'cash' | 'transfer' | 'pos_card';
+        referenceNote?: string | null;
+      };
+    }
+  | {
+      operationType: 'offline_stock_movement';
+      clientOperationUuid: string;
+      idempotencyKey?: string;
+      occurredAt: string;
+      payload: {
+        productId: string;
+        direction: 'in' | 'out';
+        quantity: string;
+        reason: string;
+      };
+    }
+  | {
+      operationType: 'offline_customer_create';
+      clientOperationUuid: string;
+      idempotencyKey?: string;
+      occurredAt: string;
+      payload: {
+        fullName: string;
+        phone?: string | null;
+        email?: string | null;
+        address?: string | null;
+        creditLimit?: string | null;
+      };
+    };
+
+export interface ClientSyncOperationResult {
+  clientOperationUuid: string;
+  idempotencyKey?: string;
+  operationType?: ClientSyncOperationPayload['operationType'];
+  status: 'applied' | 'conflict' | 'rejected';
+  verdict?: 'accepted' | 'conflict' | 'rejected';
+  duplicate?: boolean;
+  entityId?: string;
+  receiptNumber?: string;
+  conflictId?: string;
+  errorCode?: string;
+  reason?: string;
 }
 
 export interface SubscriptionPlanCatalogItem {
@@ -398,6 +686,20 @@ export function createProductCategory(
   });
 }
 
+export function updateProductCategory(
+  accessToken: string,
+  businessId: string,
+  categoryId: string,
+  body: { name?: string; description?: string | null; isActive?: boolean },
+) {
+  return apiRequest<{ category: ProductCategory }>(`/product-categories/${categoryId}`, {
+    method: 'PATCH',
+    accessToken,
+    businessId,
+    body,
+  });
+}
+
 export function fetchProducts(
   accessToken: string,
   businessId: string,
@@ -433,6 +735,7 @@ export function createProduct(
     barcode?: string | null;
     name: string;
     unit: string;
+    imageUrl?: string | null;
     sellingPrice: string;
     costPrice?: string;
     openingStock?: string;
@@ -459,6 +762,7 @@ export function updateProduct(
     barcode?: string | null;
     name?: string;
     unit?: string;
+    imageUrl?: string | null;
     sellingPrice?: string;
     reorderLevel?: string;
     isTaxExempt?: boolean;
@@ -510,6 +814,33 @@ export function createStockAdjustment(
       body,
     },
   );
+}
+
+export function fetchInventoryReconciliation(accessToken: string, businessId: string) {
+  return apiRequest<{ reconciliation: InventoryReconciliationReport }>(
+    '/inventory/reconciliation',
+    {
+      accessToken,
+      businessId,
+    },
+  );
+}
+
+export function createStockCount(
+  accessToken: string,
+  businessId: string,
+  body: {
+    reason: string;
+    items: Array<{ productId: string; countedQuantity: string }>;
+  },
+) {
+  return apiRequest<{ stockCount: StockCountResult }>('/inventory/stock-counts', {
+    method: 'POST',
+    accessToken,
+    businessId,
+    idempotencyKey: generateUuid(),
+    body,
+  });
 }
 
 export function fetchRestocks(accessToken: string, businessId: string, limit = 30) {
@@ -697,11 +1028,34 @@ export function fetchCustomerDetail(accessToken: string, businessId: string, cus
   return apiRequest<{
     customer: CustomerItem;
     openCreditSales: SaleRecord[];
+    purchaseHistory?: SaleRecord[];
     debtPayments: DebtPaymentRecord[];
+    debtAdjustments?: CustomerDebtAdjustmentItem[];
+    reminders?: CustomerReminderItem[];
+    reconciliation?: CustomerLedgerReconciliation;
   }>(`/customers/${customerId}`, {
     accessToken,
     businessId,
   });
+}
+
+export function fetchCustomerStatement(
+  accessToken: string,
+  businessId: string,
+  customerId: string,
+  opts: { from?: string; to?: string } = {},
+) {
+  const q = new URLSearchParams();
+  if (opts.from) q.set('from', opts.from);
+  if (opts.to) q.set('to', opts.to);
+  const qs = q.toString();
+  return apiRequest<{ statement: CustomerStatementReport }>(
+    `/customers/${customerId}/statement${qs ? `?${qs}` : ''}`,
+    {
+      accessToken,
+      businessId,
+    },
+  );
 }
 
 export function createCustomer(
@@ -724,17 +1078,44 @@ export function createCustomer(
   });
 }
 
+export function updateCustomer(
+  accessToken: string,
+  businessId: string,
+  customerId: string,
+  body: {
+    fullName?: string;
+    phone?: string | null;
+    email?: string | null;
+    address?: string | null;
+    creditLimit?: string | null;
+    isActive?: boolean;
+  },
+) {
+  return apiRequest<{ customer: CustomerItem }>(`/customers/${customerId}`, {
+    method: 'PATCH',
+    accessToken,
+    businessId,
+    body,
+  });
+}
+
 export function collectCustomerDebtPayment(
   accessToken: string,
   businessId: string,
   customerId: string,
-  body: { amount: string; method: 'cash' | 'transfer' | 'pos_card'; referenceNote?: string | null },
+  body: {
+    amount: string;
+    method: 'cash' | 'transfer' | 'pos_card';
+    referenceNote?: string | null;
+    saleIds?: string[];
+  },
+  idempotencyKey?: string,
 ) {
   return apiRequest<{ debtPayment: DebtPaymentRecord }>(`/customers/${customerId}/debt-payments`, {
     method: 'POST',
     accessToken,
     businessId,
-    idempotencyKey: generateUuid(),
+    idempotencyKey: idempotencyKey ?? generateUuid(),
     body,
   });
 }
@@ -745,6 +1126,7 @@ export function reverseCustomerDebtPayment(
   customerId: string,
   paymentId: string,
   reason: string,
+  idempotencyKey?: string,
 ) {
   return apiRequest<{ debtPayment: DebtPaymentRecord }>(
     `/customers/${customerId}/debt-payments/${paymentId}/reverse`,
@@ -752,10 +1134,74 @@ export function reverseCustomerDebtPayment(
       method: 'POST',
       accessToken,
       businessId,
-      idempotencyKey: generateUuid(),
+      idempotencyKey: idempotencyKey ?? generateUuid(),
       body: { reason },
     },
   );
+}
+
+export function createCustomerDebtAdjustment(
+  accessToken: string,
+  businessId: string,
+  customerId: string,
+  body: {
+    adjustmentType: CustomerDebtAdjustmentType;
+    amount: string;
+    reason: string;
+    referenceNote?: string | null;
+    saleIds?: string[];
+  },
+  idempotencyKey?: string,
+) {
+  return apiRequest<{ adjustment: CustomerDebtAdjustmentItem }>(
+    `/customers/${customerId}/adjustments`,
+    {
+      method: 'POST',
+      accessToken,
+      businessId,
+      idempotencyKey: idempotencyKey ?? generateUuid(),
+      body,
+    },
+  );
+}
+
+export function reverseCustomerDebtAdjustment(
+  accessToken: string,
+  businessId: string,
+  customerId: string,
+  adjustmentId: string,
+  reason: string,
+  idempotencyKey?: string,
+) {
+  return apiRequest<{ adjustment: CustomerDebtAdjustmentItem }>(
+    `/customers/${customerId}/adjustments/${adjustmentId}/reverse`,
+    {
+      method: 'POST',
+      accessToken,
+      businessId,
+      idempotencyKey: idempotencyKey ?? generateUuid(),
+      body: { reason },
+    },
+  );
+}
+
+export function createCustomerReminder(
+  accessToken: string,
+  businessId: string,
+  customerId: string,
+  body: {
+    channel: CustomerReminderChannel;
+    dueNote?: string | null;
+  },
+  idempotencyKey?: string,
+) {
+  return apiRequest<{ reminder: CustomerReminderItem }>(`/customers/${customerId}/reminders`, {
+    method: 'POST',
+    accessToken,
+    businessId,
+    idempotencyKey: idempotencyKey ?? generateUuid(),
+    body,
+  });
 }
 
 // ============================================================================
@@ -783,8 +1229,12 @@ export function fetchExpenses(
   accessToken: string,
   businessId: string,
   opts: {
+    search?: string;
     categoryId?: string;
     status?: 'posted' | 'reversed';
+    paymentMethod?: 'cash' | 'transfer' | 'pos_card';
+    from?: string;
+    to?: string;
     limit?: number;
     offset?: number;
   } = {},
@@ -792,13 +1242,66 @@ export function fetchExpenses(
   const q = new URLSearchParams();
   q.set('limit', String(opts.limit ?? 50));
   q.set('offset', String(opts.offset ?? 0));
+  if (opts.search?.trim()) q.set('search', opts.search.trim());
   if (opts.categoryId) q.set('categoryId', opts.categoryId);
   if (opts.status) q.set('status', opts.status);
+  if (opts.paymentMethod) q.set('paymentMethod', opts.paymentMethod);
+  if (opts.from) q.set('from', opts.from);
+  if (opts.to) q.set('to', opts.to);
 
   return apiRequest<{ expenses: ExpenseItem[] }>(`/expenses?${q.toString()}`, {
     accessToken,
     businessId,
   });
+}
+
+export function uploadExpenseAttachment(
+  accessToken: string,
+  businessId: string,
+  body: {
+    fileName: string;
+    mimeType: 'application/pdf' | 'image/jpeg' | 'image/png';
+    contentBase64: string;
+    expenseId?: string | null;
+  },
+  idempotencyKey?: string,
+) {
+  return apiRequest<{ attachment: ExpenseAttachmentSummary }>('/expenses/attachments', {
+    method: 'POST',
+    accessToken,
+    businessId,
+    idempotencyKey: idempotencyKey ?? generateUuid(),
+    body,
+  });
+}
+
+export async function fetchExpenseAttachmentBlob(
+  accessToken: string,
+  businessId: string,
+  attachmentId: string,
+): Promise<{ ok: boolean; blob?: Blob; mimeType?: string; errorMessage?: string }> {
+  try {
+    const res = await fetch(`/api/v1/expenses/attachments/${attachmentId}`, {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'X-Business-ID': businessId,
+      },
+    });
+    if (!res.ok) {
+      return { ok: false, errorMessage: `Unable to load receipt attachment (${res.status}).` };
+    }
+    const blob = await res.blob();
+    return {
+      ok: true,
+      blob,
+      mimeType: res.headers.get('Content-Type') ?? blob.type,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      errorMessage: err instanceof Error ? err.message : 'Network error while loading attachment.',
+    };
+  }
 }
 
 export function createExpense(
@@ -810,15 +1313,44 @@ export function createExpense(
     paymentMethod: 'cash' | 'transfer' | 'pos_card';
     description: string;
     incurredOn: string;
+    attachmentId?: string | null;
   },
+  idempotencyKey?: string,
 ) {
   return apiRequest<{ expense: ExpenseItem }>('/expenses', {
     method: 'POST',
     accessToken,
     businessId,
-    idempotencyKey: generateUuid(),
+    idempotencyKey: idempotencyKey ?? generateUuid(),
     body,
   });
+}
+
+export function correctExpense(
+  accessToken: string,
+  businessId: string,
+  expenseId: string,
+  body: {
+    categoryId: string;
+    amount: string;
+    paymentMethod: 'cash' | 'transfer' | 'pos_card';
+    description: string;
+    incurredOn: string;
+    attachmentId?: string | null;
+    reason: string;
+  },
+  idempotencyKey?: string,
+) {
+  return apiRequest<{ originalExpense: ExpenseItem; correctedExpense: ExpenseItem }>(
+    `/expenses/${expenseId}/correct`,
+    {
+      method: 'POST',
+      accessToken,
+      businessId,
+      idempotencyKey: idempotencyKey ?? generateUuid(),
+      body,
+    },
+  );
 }
 
 export function reverseExpense(
@@ -833,6 +1365,17 @@ export function reverseExpense(
     businessId,
     idempotencyKey: generateUuid(),
     body: { reason },
+  });
+}
+
+export function fetchExpenseAuditTrail(
+  accessToken: string,
+  businessId: string,
+  expenseId: string,
+) {
+  return apiRequest<ExpenseAuditResponse>(`/expenses/${expenseId}/audit`, {
+    accessToken,
+    businessId,
   });
 }
 
@@ -968,35 +1511,22 @@ export function pushSyncOperations(
   accessToken: string,
   businessId: string,
   deviceId: string,
-  operations: Array<{
-    operationType: 'offline_sale';
-    clientOperationUuid: string;
-    occurredAt: string;
-    payload: {
-      clientSaleUuid: string;
-      customerId?: string | null;
-      deviceId: string;
-      offlineReceiptNumber: string;
-      notes?: string | null;
-      items: Array<{ productId: string; quantity: string; discountAmount: string }>;
-      payments: Array<{ method: TenderMethod; amount: string; referenceNote?: string | null }>;
-    };
-  }>,
+  operations: ClientSyncOperationPayload[],
+  batchIdempotencyKey?: string,
 ) {
   return apiRequest<{
-    results: Array<{
-      clientOperationUuid: string;
-      status: 'applied' | 'conflict';
-      entityId?: string;
-      conflictId?: string;
-      reason?: string;
-    }>;
+    processedCount?: number;
+    appliedCount?: number;
+    acceptedCount?: number;
+    conflictCount?: number;
+    rejectedCount?: number;
+    results: ClientSyncOperationResult[];
   }>('/sync/push', {
     method: 'POST',
     accessToken,
     businessId,
     deviceId,
-    idempotencyKey: generateUuid(),
+    idempotencyKey: batchIdempotencyKey ?? generateUuid(),
     body: { operations },
   });
 }

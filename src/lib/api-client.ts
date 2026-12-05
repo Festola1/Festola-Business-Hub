@@ -1,3 +1,4 @@
+import { clearRegisteredLocalDevice, getRegisteredLocalDevice } from './offline-store';
 import { emitWorkspaceEvent, type WorkspaceTopic } from './workspace-events';
 
 function inferTopicsFromPath(normalizedPath: string): WorkspaceTopic[] {
@@ -91,8 +92,14 @@ export async function apiRequest<T>(
   }
   if (options.businessId) {
     headers['X-Business-ID'] = options.businessId;
-  }
-  if (options.deviceId) {
+    const resolvedDeviceId =
+      options.deviceId !== undefined
+        ? options.deviceId
+        : (getRegisteredLocalDevice(options.businessId)?.deviceId ?? null);
+    if (resolvedDeviceId) {
+      headers['X-Device-ID'] = resolvedDeviceId;
+    }
+  } else if (options.deviceId) {
     headers['X-Device-ID'] = options.deviceId;
   }
   if (options.idempotencyKey) {
@@ -121,6 +128,25 @@ export async function apiRequest<T>(
     }
 
     const payload = (await response.json()) as ApiResponse<T>;
+    if (!payload.success && options.businessId) {
+      const isRevoked =
+        payload.error?.details?.reason === 'DEVICE_REVOKED' ||
+        (payload.error?.code === 'DEVICE_REVOKED' && payload.error?.details?.expired !== true);
+      if (isRevoked) {
+        clearRegisteredLocalDevice(options.businessId);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new window.CustomEvent('festola:device-revoked', {
+              detail: {
+                businessId: options.businessId,
+                deviceId: headers['X-Device-ID'] ?? null,
+                message: payload.error?.message ?? 'This device has been revoked.',
+              },
+            }),
+          );
+        }
+      }
+    }
     if (payload.success && method !== 'GET' && options.businessId) {
       emitWorkspaceEvent(options.businessId, inferTopicsFromPath(normalizedPath));
     }

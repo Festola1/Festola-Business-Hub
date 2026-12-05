@@ -29,7 +29,7 @@ describe('Stage 09 PWA Manifest, Icons & Service Worker Boundary Verification', 
     expect(viteConfig).toContain("theme_color: '#991B1B'");
     expect(viteConfig).toContain("background_color: '#F4F5F7'");
     expect(viteConfig).toContain("display: 'standalone'");
-    expect(viteConfig).toContain('navigateFallbackDenylist: [/^\\/api\\//]');
+    expect(viteConfig).toContain('navigateFallbackDenylist: [/^\\/api\\//, /^\\/__/, /^\\/_aistudio/]');
   });
 
   it('verifies index.html includes approved theme color, iOS PWA meta tags, and synchronized title/OG tags', () => {

@@ -71,9 +71,6 @@ export function createDbPool(env: ServerEnv): DbPoolHandle | null {
     pool.on('error', (err) => {
       console.error('Unexpected error on idle PostgreSQL pool client:', err);
     });
-  } else if (isCloudSqlConfigured(env)) {
-    pool = createPool();
-    sharedGlobalPool = true;
   } else {
     return null;
   }

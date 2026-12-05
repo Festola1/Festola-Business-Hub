@@ -12,6 +12,7 @@ import { requireIdempotencyKey, type IdempotencyAwareRequest } from '../../lib/t
 import {
   CreateRestockBatchSchema,
   CreateStockAdjustmentSchema,
+  CreateStockCountSchema,
   ProductListQuerySchema,
   StockMovementQuerySchema,
 } from '../commerce/commerce.types.ts';
@@ -37,9 +38,22 @@ export function createInventoryRouter(deps: DomainRouterDeps): Router {
   );
 
   router.get(
+    '/inventory/reconciliation',
+    deps.requireTenant,
+    requirePermission('inventory.view'),
+    deps.rateLimiters.standardRead,
+    asyncHandler(async (req, res) => {
+      const reconciliation = await deps
+        .getService()
+        .getInventoryReconciliation(req.tenantContext!);
+      res.status(200).json({ success: true, data: { reconciliation } });
+    }),
+  );
+
+  router.get(
     '/inventory/movements',
     deps.requireTenant,
-    requirePermission('inventory.receive_and_adjust'),
+    requirePermission('inventory.view'),
     deps.rateLimiters.standardRead,
     asyncHandler(async (req, res) => {
       const query = parseQuery(StockMovementQuerySchema, req.query);
@@ -67,10 +81,26 @@ export function createInventoryRouter(deps: DomainRouterDeps): Router {
     }),
   );
 
+  router.post(
+    '/inventory/stock-counts',
+    deps.requireTenant,
+    requirePermission('inventory.receive_and_adjust'),
+    requireWritableSubscription,
+    deps.rateLimiters.financialWrite,
+    requireIdempotencyKey,
+    asyncHandler(async (req: IdempotencyAwareRequest, res) => {
+      const input = parseBody(CreateStockCountSchema, req.body);
+      await runIdempotentRoute(req, res, deps, '/inventory/stock-counts', input, 201, async () => {
+        const stockCount = await deps.getService().createStockCount(req.tenantContext!, input);
+        return { stockCount };
+      });
+    }),
+  );
+
   router.get(
     '/restocks',
     deps.requireTenant,
-    requirePermission('inventory.receive_and_adjust'),
+    requirePermission('inventory.view'),
     deps.rateLimiters.standardRead,
     asyncHandler(async (req, res) => {
       const query = parseQuery(BasePaginationQuerySchema, req.query);
@@ -91,7 +121,7 @@ export function createInventoryRouter(deps: DomainRouterDeps): Router {
   router.get(
     '/restocks/:batchId',
     deps.requireTenant,
-    requirePermission('inventory.receive_and_adjust'),
+    requirePermission('inventory.view'),
     deps.rateLimiters.standardRead,
     asyncHandler(async (req, res) => {
       const batchId = parseUuidParam(req.params.batchId, 'batchId');

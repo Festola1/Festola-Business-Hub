@@ -288,6 +288,7 @@ export const products = pgTable(
     barcode: varchar('barcode', { length: 128 }),
     name: text('name').notNull(),
     unit: varchar('unit', { length: 32 }).notNull().default('pcs'),
+    imageUrl: text('image_url'),
     sellingPrice: numeric('selling_price', { precision: 18, scale: 2 }).notNull(),
     costPrice: numeric('cost_price', { precision: 18, scale: 2 }).notNull().default('0.00'),
     reorderLevel: numeric('reorder_level', { precision: 18, scale: 3 }).notNull().default('0.000'),
@@ -608,6 +609,90 @@ export const customerDebtAllocations = pgTable(
   (table) => [index('idx_debt_alloc_tenant_payment').on(table.businessId, table.debtPaymentId)],
 );
 
+export const customerDebtAdjustments = pgTable(
+  'customer_debt_adjustments',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    businessId: uuid('business_id')
+      .notNull()
+      .references(() => businesses.id, { onDelete: 'restrict' }),
+    customerId: uuid('customer_id')
+      .notNull()
+      .references(() => customers.id, { onDelete: 'restrict' }),
+    adjustmentType: text('adjustment_type').notNull(),
+    amount: numeric('amount', { precision: 18, scale: 2 }).notNull(),
+    reason: text('reason').notNull(),
+    referenceNote: text('reference_note'),
+    status: text('status').notNull().default('posted'),
+    reversalReason: text('reversal_reason'),
+    reversedBy: uuid('reversed_by').references(() => userProfiles.id, { onDelete: 'restrict' }),
+    reversedAt: timestamp('reversed_at', { withTimezone: true }),
+    authorizedBy: uuid('authorized_by')
+      .notNull()
+      .references(() => userProfiles.id, { onDelete: 'restrict' }),
+    appliedAt: timestamp('applied_at', { withTimezone: true }).notNull().defaultNow(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_debt_adjustments_tenant_customer').on(
+      table.businessId,
+      table.customerId,
+      table.appliedAt,
+    ),
+  ],
+);
+
+export const customerDebtAdjustmentAllocations = pgTable(
+  'customer_debt_adjustment_allocations',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    businessId: uuid('business_id')
+      .notNull()
+      .references(() => businesses.id, { onDelete: 'restrict' }),
+    adjustmentId: uuid('adjustment_id')
+      .notNull()
+      .references(() => customerDebtAdjustments.id, { onDelete: 'restrict' }),
+    saleId: uuid('sale_id')
+      .notNull()
+      .references(() => sales.id, { onDelete: 'restrict' }),
+    allocatedAmount: numeric('allocated_amount', { precision: 18, scale: 2 }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_debt_adj_alloc_tenant_adj').on(table.businessId, table.adjustmentId),
+  ],
+);
+
+export const customerReminders = pgTable(
+  'customer_reminders',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    businessId: uuid('business_id')
+      .notNull()
+      .references(() => businesses.id, { onDelete: 'restrict' }),
+    customerId: uuid('customer_id')
+      .notNull()
+      .references(() => customers.id, { onDelete: 'restrict' }),
+    channel: text('channel').notNull(),
+    recipientContact: text('recipient_contact'),
+    outstandingSnapshot: numeric('outstanding_snapshot', { precision: 18, scale: 2 }).notNull(),
+    openInvoiceCount: integer('open_invoice_count').notNull().default(0),
+    messageText: text('message_text').notNull(),
+    dueNote: text('due_note'),
+    sentBy: uuid('sent_by')
+      .notNull()
+      .references(() => userProfiles.id, { onDelete: 'restrict' }),
+    sentAt: timestamp('sent_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_customer_reminders_tenant_customer').on(
+      table.businessId,
+      table.customerId,
+      table.sentAt,
+    ),
+  ],
+);
+
 export const receipts = pgTable(
   'receipts',
   {
@@ -748,6 +833,32 @@ export const expenses = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [index('idx_expenses_business_created').on(table.businessId, table.createdAt)],
+);
+
+export const attachments = pgTable(
+  'attachments',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    businessId: uuid('business_id')
+      .notNull()
+      .references(() => businesses.id, { onDelete: 'restrict' }),
+    entityType: text('entity_type').notNull(),
+    entityId: uuid('entity_id').notNull(),
+    storageBucket: varchar('storage_bucket', { length: 64 }).notNull(),
+    storagePath: text('storage_path').notNull().unique(),
+    fileName: text('file_name').notNull(),
+    mimeType: varchar('mime_type', { length: 128 }).notNull(),
+    byteSize: integer('byte_size').notNull(),
+    sha256Checksum: varchar('sha256_checksum', { length: 64 }).notNull(),
+    uploadedByUserId: uuid('uploaded_by_user_id')
+      .notNull()
+      .references(() => userProfiles.id, { onDelete: 'restrict' }),
+    archivedAt: timestamp('archived_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_attachments_tenant_entity').on(table.businessId, table.entityType, table.entityId),
+  ],
 );
 
 // ============================================================================

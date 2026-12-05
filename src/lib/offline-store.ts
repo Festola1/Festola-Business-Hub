@@ -2,6 +2,7 @@ import type {
   BusinessDebtPaymentItem,
   CurrentSubscriptionSummary,
   CustomerItem,
+  ExpenseCategoryItem,
   FinancialSummaryReport,
   InventoryValuationReport,
   ProductCategory,
@@ -76,6 +77,7 @@ export interface OfflineBootstrapCache {
   syncCursor: string;
   products: ProductItem[];
   customers: CustomerItem[];
+  expenseCategories?: ExpenseCategoryItem[];
 }
 
 export interface DashboardCachedSnapshot {
@@ -180,6 +182,16 @@ export function setRegisteredLocalDevice(
   try {
     window.localStorage.setItem(key, JSON.stringify(device));
     mirrorToIndexedDb(key, device);
+  } catch {
+    return;
+  }
+}
+
+export function clearRegisteredLocalDevice(businessId: string): void {
+  const key = deviceKey(businessId);
+  try {
+    window.localStorage.removeItem(key);
+    mirrorToIndexedDb(key, null);
   } catch {
     return;
   }

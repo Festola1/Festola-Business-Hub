@@ -18,6 +18,7 @@ import {
   RefreshCw,
   Search,
   Settings,
+  ShieldAlert,
   ShoppingBag,
   ShoppingCart,
   Smartphone,
@@ -31,12 +32,20 @@ import {
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router';
 import { useAuth } from '../../contexts/AuthContext';
+import { useOfflineSync } from '../../contexts/OfflineSyncContext';
 import { useOnlineStatus } from '../../hooks/useOnlineStatus';
 import { fetchNotifications } from '../../lib/notifications-api';
+import type { PartitionCounts } from '../../lib/offline-db';
 import { getTotalQueuedOfflineCount } from '../../lib/offline-store';
-import { canRoleAccess, getVisibleNavItems, type NavIconKey } from '../../lib/permissions';
+import {
+  canMembershipAccess,
+  formatRoleLabel,
+  getVisibleNavItems,
+  type NavIconKey,
+} from '../../lib/permissions';
 import { useWorkspaceEventTick } from '../../lib/workspace-events';
 import { PWAInstallButton } from '../pwa/PWAInstallButton';
+import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { ErrorBoundary } from '../ui/ErrorBoundary';
 import { Modal } from '../ui/Modal';
 
@@ -70,12 +79,7 @@ function getInitials(fullName?: string | null): string {
   return `${first}${last}`.toUpperCase();
 }
 
-function formatRoleLabel(role: string): string {
-  if (role === 'owner') return 'Business Owner';
-  if (role === 'manager') return 'Manager';
-  if (role === 'cashier') return 'Cashier';
-  return role.charAt(0).toUpperCase() + role.slice(1);
-}
+// Role display labels come from ../../lib/permissions formatRoleLabel for all 5 approved roles.
 
 export function AppShell() {
   const navigate = useNavigate();
@@ -87,15 +91,26 @@ export function AppShell() {
     memberships,
     activeMembership,
     tenantEpoch,
+    isOfflineSession,
     selectBusiness,
     signOut,
   } = useAuth();
+  const {
+    grantStatus,
+    counts: dexieCounts,
+    totalUnresolvedCount,
+    isSyncing,
+    syncNow,
+    getLogoutPendingSummary,
+  } = useOfflineSync();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [unreadCount, setUnreadCount] = useState<number>(0);
   const [announcement, setAnnouncement] = useState<string>('');
+  const [logoutGuardCounts, setLogoutGuardCounts] = useState<PartitionCounts | null>(null);
+  const [logoutSyncing, setLogoutSyncing] = useState(false);
   const profileMenuRef = useRef<HTMLDivElement>(null);
 
   const activeBusinessId = activeMembership?.businessId ?? null;
@@ -159,14 +174,15 @@ export function AppShell() {
     return null;
   }
 
-  const visibleNav = getVisibleNavItems(activeMembership.role);
+  const visibleNav = getVisibleNavItems(activeMembership);
   const primaryNav = visibleNav.filter((item) => item.section !== 'system');
   const systemNav = visibleNav.filter((item) => item.section === 'system');
-  const canManageBilling = canRoleAccess(activeMembership.role, 'billing.manage');
-  const canManageSettings = canRoleAccess(activeMembership.role, 'settings.manage');
-  // Re-evaluate queued operations reactively whenever syncEventTick increments
-  const queuedOfflineCount =
+  const canManageBilling = canMembershipAccess(activeMembership, 'billing.manage');
+  const canManageSettings = canMembershipAccess(activeMembership, 'settings.manage');
+  // Re-evaluate queued operations reactively combining Dexie and legacy offline counts
+  const legacyQueuedCount =
     syncEventTick >= 0 ? getTotalQueuedOfflineCount(activeMembership.businessId) : 0;
+  const queuedOfflineCount = Math.max(totalUnresolvedCount, legacyQueuedCount);
 
   const primaryMobile = visibleNav.filter((item) => item.mobilePrimary);
   const customersFallback = visibleNav.find((item) => item.path === '/app/customers');
@@ -177,11 +193,38 @@ export function AppShell() {
       ? [...primaryMobile, customersFallback].slice(0, 4)
       : primaryMobile.slice(0, 4);
 
+  const performSignOut = async () => {
+    setMobileMenuOpen(false);
+    setProfileMenuOpen(false);
+    setLogoutGuardCounts(null);
+    await signOut();
+    navigate('/login', { replace: true });
+  };
+
   const handleSignOut = async () => {
     setMobileMenuOpen(false);
     setProfileMenuOpen(false);
-    await signOut();
-    navigate('/login', { replace: true });
+    const pendingSummary = await getLogoutPendingSummary();
+    if (pendingSummary.unresolvedFinancial > 0) {
+      setLogoutGuardCounts(pendingSummary);
+      return;
+    }
+    await performSignOut();
+  };
+
+  const handleSyncThenSignOut = async () => {
+    setLogoutSyncing(true);
+    try {
+      await syncNow();
+      const afterCounts = await getLogoutPendingSummary();
+      if (afterCounts.unresolvedFinancial === 0) {
+        await performSignOut();
+      } else {
+        setLogoutGuardCounts(afterCounts);
+      }
+    } finally {
+      setLogoutSyncing(false);
+    }
   };
 
   const handleBusinessChange = (nextBusinessId: string) => {
@@ -529,41 +572,95 @@ export function AppShell() {
 
             {/* Right: Online/Sync status, Landing Page, Notifications, Install PWA, User Profile Dropdown */}
             <div className="flex shrink-0 items-center gap-2">
-              <Link
-                to="/app/sync"
-                aria-label={
-                  !isOnline
-                    ? `Offline mode, ${queuedOfflineCount} queued`
-                    : queuedOfflineCount > 0
-                      ? `Online, ${queuedOfflineCount} pending sync`
-                      : 'Online and synced'
-                }
-                title="Connectivity & offline sync status"
-                className={`inline-flex h-10 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold whitespace-nowrap transition-colors ${
-                  !isOnline
-                    ? 'border-[#F59E0B] bg-[#FFFBEB] text-[#92400E]'
-                    : queuedOfflineCount > 0
-                      ? 'border-[#FECACA] bg-[#FEF2F2] text-[#991B1B]'
-                      : 'border-[#E4E4E7] bg-white text-[#18181B] hover:bg-[#F4F5F7]'
-                }`}
-              >
-                {!isOnline ? (
-                  <WifiOff className="h-3.5 w-3.5 shrink-0 text-[#D97706]" aria-hidden="true" />
-                ) : queuedOfflineCount > 0 ? (
-                  <RefreshCw className="h-3.5 w-3.5 shrink-0 text-[#991B1B]" aria-hidden="true" />
-                ) : (
-                  <Wifi className="h-3.5 w-3.5 shrink-0 text-[#16A34A]" aria-hidden="true" />
-                )}
-                <span className="hidden md:inline">
-                  {!isOnline
-                    ? queuedOfflineCount > 0
-                      ? `Offline · ${queuedOfflineCount} queued`
-                      : 'Offline'
-                    : queuedOfflineCount > 0
-                      ? `Sync pending (${queuedOfflineCount})`
-                      : 'Online · Synced'}
-                </span>
-              </Link>
+              {(() => {
+                const statusInfo = (() => {
+                  if (grantStatus === 'revoked') {
+                    return {
+                      label: 'Device revoked',
+                      aria: 'Device revoked, local cache wiped',
+                      tone: 'border-[#DC2626] bg-[#FEF2F2] text-[#991B1B]',
+                      icon: <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-[#DC2626]" aria-hidden="true" />,
+                    };
+                  }
+                  if (grantStatus === 'expired') {
+                    return {
+                      label: 'Auth expired',
+                      aria: 'Offline device authorization expired',
+                      tone: 'border-[#F59E0B] bg-[#FFFBEB] text-[#92400E]',
+                      icon: <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#D97706]" aria-hidden="true" />,
+                    };
+                  }
+                  if (isSyncing) {
+                    return {
+                      label: 'Syncing...',
+                      aria: 'Syncing offline operations',
+                      tone: 'border-[#BFDBFE] bg-[#EFF6FF] text-[#1D4ED8]',
+                      icon: <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[#1D4ED8]" aria-hidden="true" />,
+                    };
+                  }
+                  if (!isOnline) {
+                    return {
+                      label:
+                        queuedOfflineCount > 0
+                          ? `Offline · ${queuedOfflineCount} queued`
+                          : 'Offline',
+                      aria: `Offline mode, ${queuedOfflineCount} queued`,
+                      tone: 'border-[#F59E0B] bg-[#FFFBEB] text-[#92400E]',
+                      icon: <WifiOff className="h-3.5 w-3.5 shrink-0 text-[#D97706]" aria-hidden="true" />,
+                    };
+                  }
+                  if (dexieCounts.conflict > 0) {
+                    return {
+                      label: `${dexieCounts.conflict} conflict${dexieCounts.conflict === 1 ? '' : 's'}`,
+                      aria: `Online, ${dexieCounts.conflict} sync conflicts require review`,
+                      tone: 'border-[#FECACA] bg-[#FEF2F2] text-[#991B1B]',
+                      icon: <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#DC2626]" aria-hidden="true" />,
+                    };
+                  }
+                  if (dexieCounts.rejected > 0) {
+                    return {
+                      label: `${dexieCounts.rejected} rejected`,
+                      aria: `Online, ${dexieCounts.rejected} rejected operations require review`,
+                      tone: 'border-[#FECACA] bg-[#FEF2F2] text-[#991B1B]',
+                      icon: <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#DC2626]" aria-hidden="true" />,
+                    };
+                  }
+                  if (queuedOfflineCount > 0) {
+                    return {
+                      label: `Pending (${queuedOfflineCount})`,
+                      aria: `Online, ${queuedOfflineCount} pending sync`,
+                      tone: 'border-[#FECACA] bg-[#FEF2F2] text-[#991B1B]',
+                      icon: <RefreshCw className="h-3.5 w-3.5 shrink-0 text-[#991B1B]" aria-hidden="true" />,
+                    };
+                  }
+                  if (grantStatus === 'expiring_soon') {
+                    return {
+                      label: 'Auth expiring',
+                      aria: 'Offline device authorization expiring soon',
+                      tone: 'border-[#F59E0B] bg-[#FFFBEB] text-[#92400E]',
+                      icon: <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#D97706]" aria-hidden="true" />,
+                    };
+                  }
+                  return {
+                    label: 'Online · Synced',
+                    aria: 'Online and synced',
+                    tone: 'border-[#E4E4E7] bg-white text-[#18181B] hover:bg-[#F4F5F7]',
+                    icon: <Wifi className="h-3.5 w-3.5 shrink-0 text-[#16A34A]" aria-hidden="true" />,
+                  };
+                })();
+
+                return (
+                  <Link
+                    to="/app/sync"
+                    aria-label={statusInfo.aria}
+                    title="Connectivity & offline sync status"
+                    className={`inline-flex h-10 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold whitespace-nowrap transition-colors ${statusInfo.tone}`}
+                  >
+                    {statusInfo.icon}
+                    <span className="hidden font-mono-tabular md:inline">{statusInfo.label}</span>
+                  </Link>
+                );
+              })()}
 
               <Link
                 to="/"
@@ -732,6 +829,87 @@ export function AppShell() {
             </div>
           )}
 
+          {/* Contextual Offline Device Revocation / Authorization Expiry / Offline Reopen Banner */}
+          {grantStatus === 'revoked' && (
+            <div
+              role="alert"
+              className="mb-6 flex items-start justify-between gap-3 rounded-xl border border-[#DC2626] bg-white p-4 text-sm shadow-2xs"
+            >
+              <div className="flex items-start gap-3">
+                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[#DC2626]" aria-hidden="true" />
+                <div>
+                  <p className="font-semibold text-[#151B2B]">Offline device revoked</p>
+                  <p className="mt-0.5 text-xs text-[#6B7280]">
+                    This device was revoked by an administrator. Local cached catalog data has been
+                    wiped and new offline writes are blocked. Unresolved financial entries remain
+                    visible on Offline Sync for audit review.
+                  </p>
+                </div>
+              </div>
+              <Link
+                to="/app/sync"
+                className="shrink-0 rounded-lg border border-[#E5E7EB] px-3 py-1.5 text-xs font-semibold text-[#151B2B] hover:bg-[#F8F8FA]"
+              >
+                Review Sync
+              </Link>
+            </div>
+          )}
+
+          {(grantStatus === 'expired' || grantStatus === 'expiring_soon') && (
+            <div
+              role="status"
+              className="mb-6 flex items-start justify-between gap-3 rounded-xl border border-[#F59E0B] bg-white p-4 text-sm shadow-2xs"
+            >
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706]" aria-hidden="true" />
+                <div>
+                  <p className="font-semibold text-[#151B2B]">
+                    {grantStatus === 'expired'
+                      ? '7-day offline device authorization expired'
+                      : 'Offline device authorization expiring soon'}
+                  </p>
+                  <p className="mt-0.5 text-xs text-[#6B7280]">
+                    {grantStatus === 'expired'
+                      ? 'New offline writes are paused until you connect to the internet and re-verify this device.'
+                      : 'Reconnect and re-verify this device online within 24 hours to extend your 7-day offline authorization window.'}
+                  </p>
+                </div>
+              </div>
+              <Link
+                to="/app/sync"
+                className="shrink-0 rounded-lg border border-[#E5E7EB] px-3 py-1.5 text-xs font-semibold text-[#151B2B] hover:bg-[#F8F8FA]"
+              >
+                Open Sync
+              </Link>
+            </div>
+          )}
+
+          {isOfflineSession && grantStatus !== 'revoked' && grantStatus !== 'expired' && (
+            <div
+              role="status"
+              className="mb-6 flex items-start justify-between gap-3 rounded-xl border border-[#E5E7EB] bg-white p-3.5 text-sm shadow-2xs"
+            >
+              <div className="flex items-start gap-2.5">
+                <WifiOff className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706]" aria-hidden="true" />
+                <div>
+                  <p className="font-semibold text-[#151B2B]">
+                    Reopened in verified offline mode
+                  </p>
+                  <p className="mt-0.5 text-xs text-[#6B7280]">
+                    Approved offline operations save locally to IndexedDB. Cloud-only services and
+                    subscription verification require an internet connection.
+                  </p>
+                </div>
+              </div>
+              <Link
+                to="/app/sync"
+                className="shrink-0 rounded-lg border border-[#E5E7EB] px-3 py-1.5 text-xs font-semibold text-[#151B2B] hover:bg-[#F8F8FA]"
+              >
+                Queue ({queuedOfflineCount})
+              </Link>
+            </div>
+          )}
+
           {/* Remount child outlet cleanly whenever tenant switches or route changes */}
           <ErrorBoundary
             compact
@@ -743,6 +921,49 @@ export function AppShell() {
           </ErrorBoundary>
         </main>
       </div>
+
+      {/* Safe Logout Confirmation when Unresolved Financial Offline Operations Exist */}
+      <ConfirmDialog
+        open={Boolean(logoutGuardCounts)}
+        onClose={() => setLogoutGuardCounts(null)}
+        onConfirm={() => void performSignOut()}
+        title="Unsynced offline operations detected"
+        description="Signing out clears your active session tokens and dashboard caches, while safely preserving your unresolved offline financial operations in this device's private user partition."
+        confirmLabel="Sign Out & Keep Pending Locally"
+        cancelLabel="Stay Signed In"
+        destructive
+        loading={logoutSyncing}
+      >
+        {logoutGuardCounts && (
+          <div className="space-y-3">
+            <div className="rounded-xl border border-[#E5E7EB] bg-[#F8F8FA] p-3 text-xs text-[#151B2B]">
+              <p className="font-semibold">Unresolved records on this device:</p>
+              <p className="mt-1 font-mono-tabular text-[#4B5565]">
+                {logoutGuardCounts.pending + logoutGuardCounts.syncing} pending ·{' '}
+                {logoutGuardCounts.conflict} conflict · {logoutGuardCounts.rejected} rejected
+              </p>
+              <p className="mt-1.5 text-[#6B7280]">
+                Nothing will be silently discarded. When you sign back in on this device, these
+                items will remain visible for sync and review.
+              </p>
+            </div>
+            {isOnline && (
+              <button
+                type="button"
+                disabled={logoutSyncing}
+                onClick={() => void handleSyncThenSignOut()}
+                className="flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-[#991B1B] bg-white px-4 text-xs font-semibold text-[#991B1B] transition-colors hover:bg-[#FEF2F2] disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${logoutSyncing ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>{logoutSyncing ? 'Syncing pending records...' : 'Sync Now Before Signing Out'}</span>
+              </button>
+            )}
+          </div>
+        )}
+      </ConfirmDialog>
 
       {/* Mobile Bottom Quick Navigation (< md) */}
       <nav

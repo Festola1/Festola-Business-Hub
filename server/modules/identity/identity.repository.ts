@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import type { DbPoolHandle } from '../../lib/db.ts';
+import { resolveEffectivePermissions } from '../../lib/rbac.ts';
 import type {
   ActiveTenantMembership,
+  AuditLogQueryFilters,
   AuditLogRecord,
   BusinessLocationRecord,
   BusinessMembershipRecord,
@@ -10,8 +12,11 @@ import type {
   BusinessRole,
   BusinessSubscriptionRecord,
   InvitableRole,
+  MembershipStatus,
+  PermissionOverrideEffect,
   RegisteredDeviceRecord,
   StaffInvitationRecord,
+  StaffPermissionOverrideRecord,
   SubscriptionPlanLimits,
   SubscriptionStatus,
   TaxMode,
@@ -79,6 +84,11 @@ export interface IdentityRepository {
     businessId: string,
   ): Promise<ActiveTenantMembership | null>;
 
+  getMembershipStatusForAudit?(
+    userId: string,
+    businessId: string,
+  ): Promise<{ membershipId: string; role: BusinessRole; status: MembershipStatus } | null>;
+
   createBusinessWithDefaults(input: CreateBusinessRepoInput): Promise<{
     business: BusinessRecord;
     defaultLocation: BusinessLocationRecord;
@@ -103,6 +113,12 @@ export interface IdentityRepository {
   ): Promise<BusinessRecord>;
 
   listStaffMembers(businessId: string, actorUserId: string): Promise<BusinessMembershipRecord[]>;
+
+  getStaffMemberByUserId?(
+    businessId: string,
+    actorUserId: string,
+    targetUserId: string,
+  ): Promise<BusinessMembershipRecord | null>;
 
   countActiveStaff(businessId: string, actorUserId: string): Promise<number>;
 
@@ -135,6 +151,15 @@ export interface IdentityRepository {
     newRole: InvitableRole;
   }): Promise<BusinessMembershipRecord | null>;
 
+  setStaffPermissionOverrides?(input: {
+    businessId: string;
+    actorUserId: string;
+    actorRole: BusinessRole;
+    targetUserId: string;
+    reason: string;
+    overrides: Array<{ permissionCode: string; effect: PermissionOverrideEffect }>;
+  }): Promise<BusinessMembershipRecord | null>;
+
   revokeStaffMember(input: {
     businessId: string;
     actorUserId: string;
@@ -143,6 +168,17 @@ export interface IdentityRepository {
   }): Promise<{ membership: BusinessMembershipRecord; revokedDevicesCount: number } | null>;
 
   listRegisteredDevices(businessId: string, actorUserId: string): Promise<RegisteredDeviceRecord[]>;
+
+  getRegisteredDeviceById?(
+    businessId: string,
+    actorUserId: string,
+    deviceId: string,
+  ): Promise<RegisteredDeviceRecord | null>;
+
+  getRegisteredDeviceForRequest?(
+    businessId: string,
+    deviceId: string,
+  ): Promise<RegisteredDeviceRecord | null>;
 
   countActiveDevices(businessId: string, actorUserId: string): Promise<number>;
 
@@ -191,11 +227,14 @@ export interface IdentityRepository {
     offlineExpiresAt: string;
   }): Promise<{ device: RegisteredDeviceRecord; status: 'active' | 'revoked' } | null>;
 
+  recordSecurityAuditLog?(input: CreateAuditLogInput): Promise<void>;
+
   listAuditLogs(
     businessId: string,
     actorUserId: string,
     limit: number,
     offset: number,
+    filters?: Omit<AuditLogQueryFilters, 'limit' | 'offset'>,
   ): Promise<AuditLogRecord[]>;
 }
 
@@ -253,17 +292,37 @@ function mapLocationRow(row: Record<string, unknown>): BusinessLocationRecord {
   };
 }
 
-function mapMembershipRow(row: Record<string, unknown>): BusinessMembershipRecord {
+function mapOverrideRow(row: Record<string, unknown>): StaffPermissionOverrideRecord {
   return {
     id: String(row.id),
     businessId: String(row.business_id),
     userId: String(row.user_id),
-    role: String(row.role) as BusinessRole,
+    permissionCode: String(row.permission_code),
+    effect: String(row.effect) as PermissionOverrideEffect,
+    reason: String(row.reason),
+    grantedBy: String(row.granted_by),
+    createdAt: new Date(String(row.created_at)).toISOString(),
+    updatedAt: new Date(String(row.updated_at)).toISOString(),
+  };
+}
+
+function mapMembershipRow(
+  row: Record<string, unknown>,
+  overrides: StaffPermissionOverrideRecord[] = [],
+): BusinessMembershipRecord {
+  const role = String(row.role) as BusinessRole;
+  return {
+    id: String(row.id),
+    businessId: String(row.business_id),
+    userId: String(row.user_id),
+    role,
     status: String(row.status) as BusinessMembershipRecord['status'],
     email: row.email ? String(row.email) : undefined,
     fullName: row.full_name ? String(row.full_name) : undefined,
     invitedBy: row.invited_by ? String(row.invited_by) : null,
     revokedAt: row.revoked_at ? new Date(String(row.revoked_at)).toISOString() : null,
+    permissionOverrides: overrides,
+    effectivePermissions: resolveEffectivePermissions(role, overrides),
     createdAt: new Date(String(row.created_at)).toISOString(),
     updatedAt: new Date(String(row.updated_at)).toISOString(),
   };
@@ -451,11 +510,20 @@ export class PgIdentityRepository implements IdentityRepository {
         return null;
       }
 
+      const overridesRes = await client.query(
+        `SELECT * FROM public.staff_permission_overrides
+         WHERE business_id = $1 AND user_id = $2
+         ORDER BY permission_code ASC`,
+        [businessId, userId],
+      );
+      const overrides = (overridesRes.rows as Array<Record<string, unknown>>).map(mapOverrideRow);
+      const role = String(row.role) as BusinessRole;
+
       return {
         businessId: String(row.business_id),
         businessName: String(row.business_name),
         userId: String(row.user_id),
-        role: String(row.role) as BusinessRole,
+        role,
         membershipStatus: String(
           row.membership_status,
         ) as ActiveTenantMembership['membershipStatus'],
@@ -469,8 +537,32 @@ export class PgIdentityRepository implements IdentityRepository {
           maxOfflineDevices: Number(row.max_offline_devices),
         },
         defaultLocationId: String(row.default_location_id),
+        permissionOverrides: overrides,
+        effectivePermissions: resolveEffectivePermissions(role, overrides),
       };
     });
+  }
+
+  async getMembershipStatusForAudit(
+    userId: string,
+    businessId: string,
+  ): Promise<{ membershipId: string; role: BusinessRole; status: MembershipStatus } | null> {
+    const res = await this.db.pool.query(
+      `SELECT id, role, status
+       FROM public.business_memberships
+       WHERE business_id = $1 AND user_id = $2
+       LIMIT 1`,
+      [businessId, userId],
+    );
+    const row = res.rows[0] as Record<string, unknown> | undefined;
+    if (!row) {
+      return null;
+    }
+    return {
+      membershipId: String(row.id),
+      role: String(row.role) as BusinessRole,
+      status: String(row.status) as MembershipStatus,
+    };
   }
 
   async createBusinessWithDefaults(input: CreateBusinessRepoInput) {
@@ -654,15 +746,62 @@ export class PgIdentityRepository implements IdentityRepository {
     actorUserId: string,
   ): Promise<BusinessMembershipRecord[]> {
     return this.db.withTenantTransaction(businessId, actorUserId, async (client) => {
+      const [res, ovRes] = await Promise.all([
+        client.query(
+          `SELECT bm.*, up.email, up.full_name
+           FROM public.business_memberships bm
+           LEFT JOIN public.user_profiles up ON up.id = bm.user_id
+           WHERE bm.business_id = $1
+           ORDER BY bm.created_at ASC`,
+          [businessId],
+        ),
+        client.query(
+          `SELECT * FROM public.staff_permission_overrides
+           WHERE business_id = $1
+           ORDER BY permission_code ASC`,
+          [businessId],
+        ),
+      ]);
+
+      const overridesByUser = new Map<string, StaffPermissionOverrideRecord[]>();
+      for (const row of ovRes.rows as Array<Record<string, unknown>>) {
+        const mapped = mapOverrideRow(row);
+        const list = overridesByUser.get(mapped.userId) ?? [];
+        list.push(mapped);
+        overridesByUser.set(mapped.userId, list);
+      }
+
+      return (res.rows as Array<Record<string, unknown>>).map((row) =>
+        mapMembershipRow(row, overridesByUser.get(String(row.user_id)) ?? []),
+      );
+    });
+  }
+
+  async getStaffMemberByUserId(
+    businessId: string,
+    actorUserId: string,
+    targetUserId: string,
+  ): Promise<BusinessMembershipRecord | null> {
+    return this.db.withTenantTransaction(businessId, actorUserId, async (client) => {
       const res = await client.query(
         `SELECT bm.*, up.email, up.full_name
          FROM public.business_memberships bm
          LEFT JOIN public.user_profiles up ON up.id = bm.user_id
-         WHERE bm.business_id = $1
-         ORDER BY bm.created_at ASC`,
-        [businessId],
+         WHERE bm.business_id = $1 AND bm.user_id = $2
+         LIMIT 1`,
+        [businessId, targetUserId],
       );
-      return (res.rows as Array<Record<string, unknown>>).map(mapMembershipRow);
+      if (!res.rows[0]) {
+        return null;
+      }
+      const ovRes = await client.query(
+        `SELECT * FROM public.staff_permission_overrides
+         WHERE business_id = $1 AND user_id = $2
+         ORDER BY permission_code ASC`,
+        [businessId, targetUserId],
+      );
+      const overrides = (ovRes.rows as Array<Record<string, unknown>>).map(mapOverrideRow);
+      return mapMembershipRow(res.rows[0] as Record<string, unknown>, overrides);
     });
   }
 
@@ -711,7 +850,7 @@ export class PgIdentityRepository implements IdentityRepository {
         action: 'staff.invited',
         entityType: 'staff_invitation',
         entityId: invitation.id,
-        metadata: { role: input.role },
+        metadata: { email: invitation.email, role: input.role },
       });
 
       return invitation;
@@ -802,6 +941,17 @@ export class PgIdentityRepository implements IdentityRepository {
     newRole: InvitableRole;
   }): Promise<BusinessMembershipRecord | null> {
     return this.db.withTenantTransaction(input.businessId, input.actorUserId, async (client) => {
+      const existingRes = await client.query(
+        `SELECT role FROM public.business_memberships
+         WHERE business_id = $1 AND user_id = $2 AND role <> 'owner' AND status = 'active'
+         LIMIT 1`,
+        [input.businessId, input.targetUserId],
+      );
+      if (!existingRes.rows[0]) {
+        return null;
+      }
+      const previousRole = String((existingRes.rows[0] as Record<string, unknown>).role);
+
       const res = await client.query(
         `UPDATE public.business_memberships
          SET role = $3
@@ -813,7 +963,15 @@ export class PgIdentityRepository implements IdentityRepository {
         return null;
       }
 
-      const membership = mapMembershipRow(res.rows[0] as Record<string, unknown>);
+      const ovRes = await client.query(
+        `SELECT * FROM public.staff_permission_overrides
+         WHERE business_id = $1 AND user_id = $2
+         ORDER BY permission_code ASC`,
+        [input.businessId, input.targetUserId],
+      );
+      const overrides = (ovRes.rows as Array<Record<string, unknown>>).map(mapOverrideRow);
+      const membership = mapMembershipRow(res.rows[0] as Record<string, unknown>, overrides);
+
       await insertAuditLogTx(client, {
         businessId: input.businessId,
         actorUserId: input.actorUserId,
@@ -821,7 +979,88 @@ export class PgIdentityRepository implements IdentityRepository {
         action: 'staff.role_updated',
         entityType: 'business_membership',
         entityId: membership.id,
-        metadata: { targetUserId: input.targetUserId, newRole: input.newRole },
+        metadata: {
+          targetUserId: input.targetUserId,
+          previousRole,
+          newRole: input.newRole,
+        },
+      });
+
+      return membership;
+    });
+  }
+
+  async setStaffPermissionOverrides(input: {
+    businessId: string;
+    actorUserId: string;
+    actorRole: BusinessRole;
+    targetUserId: string;
+    reason: string;
+    overrides: Array<{ permissionCode: string; effect: PermissionOverrideEffect }>;
+  }): Promise<BusinessMembershipRecord | null> {
+    return this.db.withTenantTransaction(input.businessId, input.actorUserId, async (client) => {
+      const memRes = await client.query(
+        `SELECT bm.*, up.email, up.full_name
+         FROM public.business_memberships bm
+         LEFT JOIN public.user_profiles up ON up.id = bm.user_id
+         WHERE bm.business_id = $1 AND bm.user_id = $2 AND bm.role <> 'owner' AND bm.status <> 'revoked'
+         LIMIT 1`,
+        [input.businessId, input.targetUserId],
+      );
+      if (!memRes.rows[0]) {
+        return null;
+      }
+
+      const prevRes = await client.query(
+        `SELECT permission_code, effect FROM public.staff_permission_overrides
+         WHERE business_id = $1 AND user_id = $2`,
+        [input.businessId, input.targetUserId],
+      );
+      const previousOverrides = (prevRes.rows as Array<Record<string, unknown>>).map((r) => ({
+        permissionCode: String(r.permission_code),
+        effect: String(r.effect),
+      }));
+
+      await client.query(
+        `DELETE FROM public.staff_permission_overrides
+         WHERE business_id = $1 AND user_id = $2`,
+        [input.businessId, input.targetUserId],
+      );
+
+      const savedOverrides: StaffPermissionOverrideRecord[] = [];
+      for (const item of input.overrides) {
+        const ins = await client.query(
+          `INSERT INTO public.staff_permission_overrides (
+            business_id, user_id, permission_code, effect, reason, granted_by
+          ) VALUES ($1, $2, $3, $4, $5, $6)
+          RETURNING *`,
+          [
+            input.businessId,
+            input.targetUserId,
+            item.permissionCode,
+            item.effect,
+            input.reason,
+            input.actorUserId,
+          ],
+        );
+        savedOverrides.push(mapOverrideRow(ins.rows[0] as Record<string, unknown>));
+      }
+
+      const membership = mapMembershipRow(memRes.rows[0] as Record<string, unknown>, savedOverrides);
+      await insertAuditLogTx(client, {
+        businessId: input.businessId,
+        actorUserId: input.actorUserId,
+        actorRole: input.actorRole,
+        action: 'staff.permissions_updated',
+        entityType: 'business_membership',
+        entityId: membership.id,
+        metadata: {
+          targetUserId: input.targetUserId,
+          targetRole: membership.role,
+          reason: input.reason,
+          previousOverrides,
+          newOverrides: input.overrides,
+        },
       });
 
       return membership;
@@ -851,6 +1090,12 @@ export class PgIdentityRepository implements IdentityRepository {
          SET status = 'revoked', revoked_at = now(), revoked_by = $3
          WHERE business_id = $1 AND user_id = $2 AND status = 'active'`,
         [input.businessId, input.targetUserId, input.actorUserId],
+      );
+
+      await client.query(
+        `DELETE FROM public.staff_permission_overrides
+         WHERE business_id = $1 AND user_id = $2`,
+        [input.businessId, input.targetUserId],
       );
 
       const membership = mapMembershipRow(memRes.rows[0] as Record<string, unknown>);
@@ -883,6 +1128,35 @@ export class PgIdentityRepository implements IdentityRepository {
       );
       return (res.rows as Array<Record<string, unknown>>).map(mapDeviceRow);
     });
+  }
+
+  async getRegisteredDeviceById(
+    businessId: string,
+    actorUserId: string,
+    deviceId: string,
+  ): Promise<RegisteredDeviceRecord | null> {
+    return this.db.withTenantTransaction(businessId, actorUserId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM public.registered_devices
+         WHERE business_id = $1 AND id = $2
+         LIMIT 1`,
+        [businessId, deviceId],
+      );
+      return res.rows[0] ? mapDeviceRow(res.rows[0] as Record<string, unknown>) : null;
+    });
+  }
+
+  async getRegisteredDeviceForRequest(
+    businessId: string,
+    deviceId: string,
+  ): Promise<RegisteredDeviceRecord | null> {
+    const res = await this.db.pool.query(
+      `SELECT * FROM public.registered_devices
+       WHERE business_id = $1 AND id = $2
+       LIMIT 1`,
+      [businessId, deviceId],
+    );
+    return res.rows[0] ? mapDeviceRow(res.rows[0] as Record<string, unknown>) : null;
   }
 
   async countActiveDevices(businessId: string, actorUserId: string): Promise<number> {
@@ -964,7 +1238,7 @@ export class PgIdentityRepository implements IdentityRepository {
         action: 'device.revoked',
         entityType: 'registered_device',
         entityId: device.id,
-        metadata: { deviceCode: device.deviceCode },
+        metadata: { deviceCode: device.deviceCode, targetUserId: device.userId },
       });
 
       return device;
@@ -996,7 +1270,7 @@ export class PgIdentityRepository implements IdentityRepository {
         action: 'staff.invitation_revoked',
         entityType: 'staff_invitation',
         entityId: invitation.id,
-        metadata: { email: invitation.email },
+        metadata: { email: invitation.email, role: invitation.role },
       });
       return invitation;
     });
@@ -1062,7 +1336,14 @@ export class PgIdentityRepository implements IdentityRepository {
         return null;
       }
 
-      const membership = mapMembershipRow(memRes.rows[0] as Record<string, unknown>);
+      const ovRes = await client.query(
+        `SELECT * FROM public.staff_permission_overrides
+         WHERE business_id = $1 AND user_id = $2`,
+        [input.businessId, input.targetUserId],
+      );
+      const overrides = (ovRes.rows as Array<Record<string, unknown>>).map(mapOverrideRow);
+      const membership = mapMembershipRow(memRes.rows[0] as Record<string, unknown>, overrides);
+
       await insertAuditLogTx(client, {
         businessId: input.businessId,
         actorUserId: input.actorUserId,
@@ -1111,19 +1392,68 @@ export class PgIdentityRepository implements IdentityRepository {
     });
   }
 
+  async recordSecurityAuditLog(input: CreateAuditLogInput): Promise<void> {
+    await this.db.pool.query(
+      `INSERT INTO public.audit_logs (
+        business_id, actor_user_id, actor_role, action, entity_type, entity_id, metadata
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+      [
+        input.businessId,
+        input.actorUserId,
+        input.actorRole,
+        input.action,
+        input.entityType,
+        input.entityId,
+        JSON.stringify(input.metadata ?? {}),
+      ],
+    );
+  }
+
   async listAuditLogs(
     businessId: string,
     actorUserId: string,
     limit: number,
     offset: number,
+    filters?: Omit<AuditLogQueryFilters, 'limit' | 'offset'>,
   ): Promise<AuditLogRecord[]> {
     return this.db.withTenantTransaction(businessId, actorUserId, async (client) => {
+      const clauses: string[] = ['business_id = $1'];
+      const params: unknown[] = [businessId];
+
+      if (filters?.action) {
+        params.push(filters.action);
+        clauses.push(`action = $${params.length}`);
+      }
+      if (filters?.actorRole) {
+        params.push(filters.actorRole);
+        clauses.push(`actor_role = $${params.length}`);
+      }
+      if (filters?.entityType) {
+        params.push(filters.entityType);
+        clauses.push(`entity_type = $${params.length}`);
+      }
+      if (filters?.from) {
+        params.push(filters.from);
+        clauses.push(`created_at >= $${params.length}::timestamptz`);
+      }
+      if (filters?.to) {
+        params.push(filters.to);
+        clauses.push(`created_at <= $${params.length}::timestamptz`);
+      }
+      if (filters?.search) {
+        params.push(`%${filters.search}%`);
+        clauses.push(
+          `(action ILIKE $${params.length} OR entity_type ILIKE $${params.length} OR metadata::text ILIKE $${params.length})`,
+        );
+      }
+
+      params.push(limit, offset);
       const res = await client.query(
         `SELECT * FROM public.audit_logs
-         WHERE business_id = $1
+         WHERE ${clauses.join(' AND ')}
          ORDER BY created_at DESC
-         LIMIT $2 OFFSET $3`,
-        [businessId, limit, offset],
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params,
       );
       return (res.rows as Array<Record<string, unknown>>).map((row) => ({
         id: String(row.id),

@@ -1,4 +1,4 @@
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { z } from 'zod';
 import {
   computeLineTaxKobo,
@@ -14,13 +14,17 @@ import {
   resolveEffectiveWacKobo,
   sanitizeCsvCell,
 } from '../../lib/money.ts';
-import { hasPermission } from '../../lib/rbac.ts';
+import { hasPermission, tenantHasPermission, type Permission } from '../../lib/rbac.ts';
+import type { IdempotencyRecordStore } from '../../lib/tx.ts';
 import { ApiError } from '../../middleware/error-handler.ts';
 import type { ActiveTenantMembership, BusinessRole } from '../identity/identity.types.ts';
 import type { CommerceRepository, CommerceTx } from './commerce.repository.ts';
 import type {
   CashierProductView,
+  CorrectExpenseSchema,
   CreateCategorySchema,
+  CreateCustomerDebtAdjustmentSchema,
+  CreateCustomerReminderSchema,
   CreateCustomerSchema,
   CreateDebtPaymentSchema,
   CreateExpenseCategorySchema,
@@ -29,10 +33,23 @@ import type {
   CreateRestockBatchSchema,
   CreateSaleSchema,
   CreateStockAdjustmentSchema,
+  CreateStockCountSchema,
+  CustomerDebtAdjustmentRecord,
   CustomerDebtPaymentRecord,
+  CustomerLedgerReconciliation,
   CustomerRecord,
+  CustomerReminderRecord,
+  CustomerStatementAllocationRef,
+  CustomerStatementEntry,
+  CustomerStatementQuerySchema,
+  CustomerStatementReport,
+  DebtAdjustmentAllocationRecord,
   DebtAllocationRecord,
+  ExpenseAttachmentRecord,
+  ExpenseAttachmentSummary,
   ExpenseRecord,
+  InventoryReconciliationItem,
+  InventoryReconciliationReport,
   NotificationQuerySchema,
   PaystackGatewayPort,
   ProductListQuerySchema,
@@ -53,17 +70,204 @@ import type {
   SaleReturnItemRecord,
   SaleReturnRecord,
   SalesByCategoryRow,
+  StockCountLineResult,
+  StockCountResult,
   StockMovementQuerySchema,
   SubscriptionCheckoutSchema,
   SubscriptionVerifySchema,
   SyncConflictRecord,
+  SyncOperationOutcome,
   SyncPushSchema,
   UpdateCategorySchema,
   UpdateCustomerSchema,
   UpdateLocationSchema,
   UpdateProductSchema,
+  UploadExpenseAttachmentSchema,
   VoidSaleSchema,
 } from './commerce.types.ts';
+
+const MAX_EXPENSE_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+
+function sanitizeAttachmentFileName(rawName: string): string {
+  const trimmed = rawName.trim();
+  if (!trimmed || trimmed.includes('..') || trimmed.includes('/') || trimmed.includes('\\')) {
+    throw new ApiError(
+      400,
+      'VALIDATION_ERROR',
+      'Attachment fileName must not contain path separators or traversal sequences.',
+    );
+  }
+  const cleaned = trimmed.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
+  if (!cleaned || cleaned.length > 120) {
+    throw new ApiError(400, 'VALIDATION_ERROR', 'Attachment fileName is invalid.');
+  }
+  return cleaned;
+}
+
+function validateAttachmentMagicBytes(
+  buffer: Buffer,
+  mimeType: 'application/pdf' | 'image/jpeg' | 'image/png',
+): void {
+  if (buffer.length === 0 || buffer.length > MAX_EXPENSE_ATTACHMENT_BYTES) {
+    throw new ApiError(
+      400,
+      'VALIDATION_ERROR',
+      'Attachment size must be between 1 byte and 5 MB.',
+    );
+  }
+
+  if (mimeType === 'application/pdf') {
+    const isPdf =
+      buffer.length >= 5 &&
+      buffer[0] === 0x25 &&
+      buffer[1] === 0x50 &&
+      buffer[2] === 0x44 &&
+      buffer[3] === 0x46 &&
+      buffer[4] === 0x2d;
+    if (!isPdf) {
+      throw new ApiError(
+        400,
+        'VALIDATION_ERROR',
+        'File signature does not match application/pdf (%PDF- header required).',
+      );
+    }
+    return;
+  }
+
+  if (mimeType === 'image/jpeg') {
+    const isJpeg =
+      buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+    if (!isJpeg) {
+      throw new ApiError(
+        400,
+        'VALIDATION_ERROR',
+        'File signature does not match image/jpeg.',
+      );
+    }
+    return;
+  }
+
+  const isPng =
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a;
+  if (!isPng) {
+    throw new ApiError(400, 'VALIDATION_ERROR', 'File signature does not match image/png.');
+  }
+}
+
+function toAttachmentSummary(record: ExpenseAttachmentRecord): ExpenseAttachmentSummary {
+  return {
+    id: record.id,
+    fileName: record.fileName,
+    mimeType: record.mimeType,
+    byteSize: record.byteSize,
+    sha256Checksum: record.sha256Checksum,
+    uploadedBy: record.uploadedBy,
+    createdAt: record.createdAt,
+  };
+}
+
+function computeSaleFinancialsKobo(sale: SaleRecord): {
+  grossSalesKobo: bigint;
+  discountsKobo: bigint;
+  returnsExTaxKobo: bigint;
+  netTaxKobo: bigint;
+  adjustedCogsKobo: bigint;
+  netCashCollectedKobo: bigint;
+  creditExtendedKobo: bigint;
+} {
+  let grossSalesKobo = 0n;
+  let discountsKobo = 0n;
+
+  for (const item of sale.items) {
+    const qtyMilli = parseQtyToMilli(item.quantity);
+    const unitPriceKobo = parseMoneyToKobo(item.unitPrice);
+    const grossLinePreDiscountKobo = multiplyQtyByKobo(qtyMilli, unitPriceKobo);
+    const netLineExTaxKobo = parseMoneyToKobo(item.lineTotal) - parseMoneyToKobo(item.taxAmount);
+    const taxRateScaled = parseTaxRatePercent(item.taxRateSnapshot);
+
+    if (
+      sale.taxEnabledSnapshot &&
+      sale.taxModeSnapshot === 'inclusive' &&
+      !item.isTaxExemptSnapshot &&
+      taxRateScaled > 0n
+    ) {
+      const grossLineExTaxKobo = computeLineTaxKobo(
+        grossLinePreDiscountKobo,
+        taxRateScaled,
+        'inclusive',
+      ).subtotalExTaxKobo;
+      grossSalesKobo += grossLineExTaxKobo;
+      discountsKobo +=
+        grossLineExTaxKobo > netLineExTaxKobo ? grossLineExTaxKobo - netLineExTaxKobo : 0n;
+    } else {
+      grossSalesKobo += grossLinePreDiscountKobo;
+      discountsKobo += parseMoneyToKobo(item.discountAmount);
+    }
+  }
+
+  let returnsExTaxKobo = 0n;
+  let netTaxKobo = parseMoneyToKobo(sale.taxAmount);
+  // Always begin from immutable historical COGS snapshotted at sale completion.
+  let adjustedCogsKobo = parseMoneyToKobo(sale.totalCogs);
+  let saleRefundsKobo = 0n;
+
+  for (const ret of sale.returns) {
+    saleRefundsKobo += parseMoneyToKobo(ret.refundAmount);
+    if (ret.items.length === 0) {
+      returnsExTaxKobo += parseMoneyToKobo(ret.totalReversed);
+      continue;
+    }
+    for (const ri of ret.items) {
+      const riTaxReversedKobo = parseMoneyToKobo(ri.taxReversed);
+      const riLineReversedTotalKobo = parseMoneyToKobo(ri.lineReversedTotal);
+      const riExTaxReversedKobo =
+        riLineReversedTotalKobo > riTaxReversedKobo
+          ? riLineReversedTotalKobo - riTaxReversedKobo
+          : 0n;
+      returnsExTaxKobo += riExTaxReversedKobo;
+      netTaxKobo -= riTaxReversedKobo;
+
+      // Restocked items reverse their immutable historical unit cost snapshot;
+      // damaged/unsellable returns remain recognized in COGS.
+      if (ri.disposition === 'restock') {
+        adjustedCogsKobo -= multiplyQtyByKobo(
+          parseQtyToMilli(ri.quantityReturned),
+          parseMoneyToKobo(ri.unitCostSnapshot),
+        );
+      }
+    }
+  }
+
+  if (adjustedCogsKobo < 0n) adjustedCogsKobo = 0n;
+  if (netTaxKobo < 0n) netTaxKobo = 0n;
+
+  let saleCheckoutCashKobo = 0n;
+  for (const p of sale.payments) {
+    if (p.method !== 'credit') {
+      saleCheckoutCashKobo += parseMoneyToKobo(p.amount);
+    }
+  }
+  const netCashCollectedKobo =
+    saleCheckoutCashKobo > saleRefundsKobo ? saleCheckoutCashKobo - saleRefundsKobo : 0n;
+
+  return {
+    grossSalesKobo,
+    discountsKobo,
+    returnsExTaxKobo,
+    netTaxKobo,
+    adjustedCogsKobo,
+    netCashCollectedKobo,
+    creditExtendedKobo: parseMoneyToKobo(sale.creditAmount),
+  };
+}
 
 function utcDateKey(date = new Date()): string {
   const y = date.getUTCFullYear();
@@ -72,11 +276,21 @@ function utcDateKey(date = new Date()): string {
   return `${y}${m}${d}`;
 }
 
+type RoleOrTenantPermissionContext =
+  | BusinessRole
+  | Pick<ActiveTenantMembership, 'role' | 'effectivePermissions' | 'permissionOverrides'>;
+
+function canViewCost(context: RoleOrTenantPermissionContext): boolean {
+  return typeof context === 'string'
+    ? hasPermission(context, 'products.view_cost')
+    : tenantHasPermission(context, 'products.view_cost');
+}
+
 export function projectProductForRole(
   product: ProductRecord,
-  role: BusinessRole,
+  roleOrTenant: RoleOrTenantPermissionContext,
 ): ProductRecord | CashierProductView {
-  if (hasPermission(role, 'products.view_cost')) {
+  if (canViewCost(roleOrTenant)) {
     return product;
   }
   return {
@@ -87,6 +301,7 @@ export function projectProductForRole(
     barcode: product.barcode,
     name: product.name,
     unit: product.unit,
+    imageUrl: product.imageUrl ?? null,
     sellingPrice: product.sellingPrice,
     onHand: product.onHand,
     reorderLevel: product.reorderLevel,
@@ -97,8 +312,11 @@ export function projectProductForRole(
   };
 }
 
-export function projectSaleForRole(sale: SaleRecord, role: BusinessRole): Record<string, unknown> {
-  if (hasPermission(role, 'products.view_cost')) {
+export function projectSaleForRole(
+  sale: SaleRecord,
+  roleOrTenant: RoleOrTenantPermissionContext,
+): Record<string, unknown> {
+  if (canViewCost(roleOrTenant)) {
     return sale as unknown as Record<string, unknown>;
   }
   const { totalCogs: _omittedTotalCogs, items, returns, ...rest } = sale;
@@ -124,14 +342,20 @@ export class CommerceService {
   private readonly repo: CommerceRepository;
   private readonly paystack: PaystackGatewayPort | null;
   private readonly paystackWebhookSecret: string;
+  private readonly idempotencyStore: IdempotencyRecordStore | null;
 
   constructor(
     repo: CommerceRepository,
-    options: { paystack?: PaystackGatewayPort | null; paystackWebhookSecret?: string } = {},
+    options: {
+      paystack?: PaystackGatewayPort | null;
+      paystackWebhookSecret?: string;
+      idempotencyStore?: IdempotencyRecordStore | null;
+    } = {},
   ) {
     this.repo = repo;
     this.paystack = options.paystack ?? null;
     this.paystackWebhookSecret = options.paystackWebhookSecret ?? '';
+    this.idempotencyStore = options.idempotencyStore ?? null;
   }
 
   // ==========================================================================
@@ -264,7 +488,7 @@ export class CommerceService {
       });
       return {
         total: page.total,
-        items: page.items.map((p) => projectProductForRole(p, tenant.role)),
+        items: page.items.map((p) => projectProductForRole(p, tenant)),
       };
     });
   }
@@ -275,7 +499,7 @@ export class CommerceService {
       if (!product) {
         throw new ApiError(404, 'NOT_FOUND', 'Product not found.');
       }
-      return projectProductForRole(product, tenant.role);
+      return projectProductForRole(product, tenant);
     });
   }
 
@@ -319,6 +543,7 @@ export class CommerceService {
         barcode: input.barcode ?? null,
         name: input.name,
         unit: input.unit,
+        imageUrl: input.imageUrl ?? null,
         sellingPrice: formatKobo(sellingKobo),
         costPrice: formatKobo(costKobo),
         weightedAvgCost: formatKobo(costKobo),
@@ -349,6 +574,10 @@ export class CommerceService {
         });
       }
 
+      if (product.isActive && reorderMilli > 0n && openingQtyMilli <= reorderMilli) {
+        await this.emitLowStockAlert(tx, tenant, product, now);
+      }
+
       await tx.recordAudit({
         businessId: tenant.businessId,
         actorUserId: tenant.userId,
@@ -361,6 +590,7 @@ export class CommerceService {
           sku: product.sku,
           sellingPrice: product.sellingPrice,
           openingStock: product.onHand,
+          imageUrl: product.imageUrl,
         },
       });
 
@@ -393,6 +623,7 @@ export class CommerceService {
       if (input.barcode !== undefined) patch.barcode = input.barcode;
       if (input.name !== undefined) patch.name = input.name;
       if (input.unit !== undefined) patch.unit = input.unit;
+      if (input.imageUrl !== undefined) patch.imageUrl = input.imageUrl;
       if (input.sellingPrice !== undefined) {
         patch.sellingPrice = formatKobo(parseMoneyToKobo(input.sellingPrice, 'sellingPrice'));
       }
@@ -414,7 +645,11 @@ export class CommerceService {
         action: 'product.updated',
         entityType: 'product',
         entityId: updated.id,
-        metadata: { sellingPrice: updated.sellingPrice, isActive: updated.isActive },
+        metadata: {
+          sellingPrice: updated.sellingPrice,
+          isActive: updated.isActive,
+          imageUrl: updated.imageUrl,
+        },
       });
 
       return updated;
@@ -510,6 +745,17 @@ export class CommerceService {
         createdAt: now,
       });
 
+      const reorderMilli = parseQtyToMilli(product.reorderLevel, 'reorderLevel');
+      if (
+        updatedProduct &&
+        updatedProduct.isActive &&
+        input.direction === 'out' &&
+        newOnHandMilli <= reorderMilli &&
+        (reorderMilli > 0n || (currentOnHandMilli > 0n && newOnHandMilli <= 0n))
+      ) {
+        await this.emitLowStockAlert(tx, tenant, updatedProduct, now);
+      }
+
       await tx.recordAudit({
         businessId: tenant.businessId,
         actorUserId: tenant.userId,
@@ -527,6 +773,244 @@ export class CommerceService {
       });
 
       return { movement, product: updatedProduct };
+    });
+  }
+
+  private async emitLowStockAlert(
+    tx: CommerceTx,
+    tenant: ActiveTenantMembership,
+    product: ProductRecord,
+    createdAt: string,
+  ): Promise<void> {
+    await tx.insertNotification({
+      id: randomUUID(),
+      businessId: tenant.businessId,
+      recipientUserId: tenant.userId,
+      channel: 'in_app',
+      category: 'low_stock',
+      title: `Low stock: ${product.name}`,
+      body: `${product.name}${product.sku ? ` (${product.sku})` : ''} is at ${product.onHand} ${product.unit} (reorder level: ${product.reorderLevel}).`,
+      metadata: {
+        productId: product.id,
+        sku: product.sku,
+        onHand: product.onHand,
+        reorderLevel: product.reorderLevel,
+      },
+      isRead: false,
+      readAt: null,
+      createdAt,
+    });
+  }
+
+  async createStockCount(
+    tenant: ActiveTenantMembership,
+    input: z.infer<typeof CreateStockCountSchema>,
+  ): Promise<StockCountResult> {
+    return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
+      const cfg = await tx.getBusinessConfig(tenant.businessId);
+      if (!cfg) {
+        throw new ApiError(404, 'BUSINESS_NOT_FOUND', 'Business configuration not found.');
+      }
+
+      const seenIds = new Set<string>();
+      for (const item of input.items) {
+        if (seenIds.has(item.productId)) {
+          throw new ApiError(
+            400,
+            'VALIDATION_ERROR',
+            'Duplicate product found in stock count submission. Submit one counted quantity per product.',
+          );
+        }
+        seenIds.add(item.productId);
+      }
+
+      const lockedProducts = await tx.lockProductsByIds(tenant.businessId, [...seenIds]);
+      const productMap = new Map(lockedProducts.map((p) => [p.id, p]));
+
+      const countId = randomUUID();
+      const now = new Date().toISOString();
+      const lineResults: StockCountLineResult[] = [];
+      let adjustedItemCount = 0;
+      let netVarianceKobo = 0n;
+
+      for (const line of input.items) {
+        const product = productMap.get(line.productId);
+        if (!product) {
+          throw new ApiError(404, 'NOT_FOUND', `Product ${line.productId} not found.`);
+        }
+
+        const systemMilli = parseSignedQtyToMilli(product.onHand, 'onHand');
+        const countedMilli = parseQtyToMilli(line.countedQuantity, 'countedQuantity');
+        const varianceMilli = countedMilli - systemMilli;
+
+        const effectiveWacKobo = resolveEffectiveWacKobo(
+          parseMoneyToKobo(product.weightedAvgCost),
+          parseMoneyToKobo(product.lastPositiveWac),
+        );
+        const varianceValueKobo =
+          varianceMilli >= 0n
+            ? multiplyQtyByKobo(varianceMilli, effectiveWacKobo)
+            : -multiplyQtyByKobo(-varianceMilli, effectiveWacKobo);
+        netVarianceKobo += varianceValueKobo;
+
+        let movementId: string | null = null;
+        let movementType: 'adjustment_in' | 'adjustment_out' | null = null;
+
+        if (varianceMilli !== 0n) {
+          adjustedItemCount += 1;
+          movementType = varianceMilli > 0n ? 'adjustment_in' : 'adjustment_out';
+
+          const prevLastPositive = parseMoneyToKobo(product.lastPositiveWac);
+          const preservedLastPositive = prevLastPositive > 0n ? prevLastPositive : effectiveWacKobo;
+
+          const updatedProduct = await tx.updateProduct(tenant.businessId, product.id, {
+            onHand: formatMilliQty(countedMilli),
+            weightedAvgCost: formatKobo(effectiveWacKobo),
+            lastPositiveWac: formatKobo(preservedLastPositive),
+          });
+
+          const movement = await tx.insertStockMovement({
+            id: randomUUID(),
+            businessId: tenant.businessId,
+            locationId: cfg.defaultLocationId,
+            productId: product.id,
+            movementType,
+            quantityDelta: formatMilliQty(varianceMilli),
+            balanceAfter: formatMilliQty(countedMilli),
+            unitCostSnapshot: formatKobo(effectiveWacKobo),
+            referenceType: 'stock_count',
+            referenceId: countId,
+            reason: input.reason,
+            createdBy: tenant.userId,
+            createdAt: now,
+          });
+          movementId = movement.id;
+
+          const reorderMilli = parseQtyToMilli(product.reorderLevel, 'reorderLevel');
+          if (
+            updatedProduct &&
+            updatedProduct.isActive &&
+            varianceMilli < 0n &&
+            countedMilli <= reorderMilli &&
+            (reorderMilli > 0n || (systemMilli > 0n && countedMilli <= 0n))
+          ) {
+            await this.emitLowStockAlert(tx, tenant, updatedProduct, now);
+          }
+        }
+
+        lineResults.push({
+          productId: product.id,
+          productName: product.name,
+          sku: product.sku,
+          systemQuantity: formatMilliQty(systemMilli),
+          countedQuantity: formatMilliQty(countedMilli),
+          varianceQuantity: formatMilliQty(varianceMilli),
+          unitCostSnapshot: formatKobo(effectiveWacKobo),
+          varianceValue: formatKobo(varianceValueKobo),
+          movementId,
+          movementType,
+        });
+      }
+
+      await tx.recordAudit({
+        businessId: tenant.businessId,
+        actorUserId: tenant.userId,
+        actorRole: tenant.role,
+        action: 'inventory.stock_count_reconciled',
+        entityType: 'stock_count',
+        entityId: countId,
+        metadata: {
+          reason: input.reason,
+          totalItemsCounted: lineResults.length,
+          adjustedItemCount,
+          netVarianceValue: formatKobo(netVarianceKobo),
+          items: lineResults,
+        },
+      });
+
+      return {
+        countId,
+        reason: input.reason,
+        countedBy: tenant.userId,
+        countedAt: now,
+        totalItemsCounted: lineResults.length,
+        adjustedItemCount,
+        netVarianceValue: formatKobo(netVarianceKobo),
+        items: lineResults,
+      };
+    });
+  }
+
+  async getInventoryReconciliation(
+    tenant: ActiveTenantMembership,
+  ): Promise<InventoryReconciliationReport> {
+    return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
+      const productsPage = await tx.listProducts(tenant.businessId, { limit: 5000, offset: 0 });
+      const ledgerSums = await tx.getStockLedgerSumsByProduct(tenant.businessId);
+
+      const items: InventoryReconciliationItem[] = [];
+      let activeProducts = 0;
+      let reconciledProducts = 0;
+      let discrepancyCount = 0;
+      let lowStockCount = 0;
+      let totalValuationKobo = 0n;
+
+      for (const product of productsPage.items) {
+        if (product.isActive) activeProducts += 1;
+
+        const onHandMilli = parseSignedQtyToMilli(product.onHand, 'onHand');
+        const ledgerMilli = parseSignedQtyToMilli(
+          ledgerSums.get(product.id) ?? '0.000',
+          'ledgerSum',
+        );
+        const discrepancyMilli = onHandMilli - ledgerMilli;
+        const isReconciled = discrepancyMilli === 0n;
+        if (isReconciled) {
+          reconciledProducts += 1;
+        } else {
+          discrepancyCount += 1;
+        }
+
+        const reorderMilli = parseQtyToMilli(product.reorderLevel, 'reorderLevel');
+        const isLowStock = product.isActive && onHandMilli <= reorderMilli;
+        if (isLowStock) lowStockCount += 1;
+
+        const effectiveWacKobo = resolveEffectiveWacKobo(
+          parseMoneyToKobo(product.weightedAvgCost),
+          parseMoneyToKobo(product.lastPositiveWac),
+        );
+        const valuationKobo =
+          onHandMilli > 0n ? multiplyQtyByKobo(onHandMilli, effectiveWacKobo) : 0n;
+        totalValuationKobo += valuationKobo;
+
+        items.push({
+          productId: product.id,
+          name: product.name,
+          sku: product.sku,
+          unit: product.unit,
+          isActive: product.isActive,
+          onHand: formatMilliQty(onHandMilli),
+          ledgerSum: formatMilliQty(ledgerMilli),
+          discrepancy: formatMilliQty(discrepancyMilli),
+          isReconciled,
+          reorderLevel: formatMilliQty(reorderMilli),
+          isLowStock,
+          weightedAvgCost: formatKobo(effectiveWacKobo),
+          valuationValue: formatKobo(valuationKobo),
+        });
+      }
+
+      return {
+        reconciled: discrepancyCount === 0,
+        checkedAt: new Date().toISOString(),
+        totalProducts: items.length,
+        activeProducts,
+        reconciledProducts,
+        discrepancyCount,
+        lowStockCount,
+        totalValuation: formatKobo(totalValuationKobo),
+        items,
+      };
     });
   }
 
@@ -719,7 +1203,7 @@ export class CommerceService {
       const discountKobo = parseMoneyToKobo(line.discountAmount, 'discountAmount');
       const grossLineKobo = multiplyQtyByKobo(qtyMilli, unitPriceKobo);
 
-      if (discountKobo > 0n && !hasPermission(tenant.role, 'sales.apply_discount')) {
+      if (discountKobo > 0n && !tenantHasPermission(tenant, 'sales.apply_discount')) {
         throw new ApiError(
           403,
           'PERMISSION_DENIED',
@@ -842,10 +1326,14 @@ export class CommerceService {
           'A registered customer is required for credit sales.',
         );
       }
-      const nextBalanceKobo =
-        parseMoneyToKobo(customer.outstandingBalance, 'outstandingBalance') + creditKobo;
+      const ledgerBefore = await this.computeCustomerLedgerStateInTx(
+        tx,
+        tenant.businessId,
+        customer,
+      );
+      const nextBalanceKobo = ledgerBefore.computedLedgerBalanceKobo + creditKobo;
       if (customer.creditLimit === null) {
-        if (!hasPermission(tenant.role, 'sales.authorize_credit_override')) {
+        if (!tenantHasPermission(tenant, 'sales.authorize_credit_override')) {
           throw new ApiError(
             403,
             'PERMISSION_DENIED',
@@ -909,6 +1397,16 @@ export class CommerceService {
         createdBy: tenant.userId,
         createdAt: now,
       });
+
+      const reorderMilli = parseQtyToMilli(product.reorderLevel, 'reorderLevel');
+      if (
+        updatedProd &&
+        updatedProd.isActive &&
+        nextOnHand <= reorderMilli &&
+        (reorderMilli > 0n || (prevOnHand > 0n && nextOnHand <= 0n))
+      ) {
+        await this.emitLowStockAlert(tx, tenant, updatedProd, now);
+      }
     }
 
     const receipt: ReceiptRecord = {
@@ -1015,7 +1513,7 @@ export class CommerceService {
     const result = await this.repo.runTenantTransaction(tenant.businessId, tenant.userId, (tx) =>
       this.executeSaleInTx(tx, tenant, input),
     );
-    return projectSaleForRole(result.sale, tenant.role);
+    return projectSaleForRole(result.sale, tenant);
   }
 
   async listSales(tenant: ActiveTenantMembership, query: z.infer<typeof SaleListQuerySchema>) {
@@ -1034,7 +1532,7 @@ export class CommerceService {
       });
       return {
         total: page.total,
-        items: page.items.map((s) => projectSaleForRole(s, tenant.role)),
+        items: page.items.map((s) => projectSaleForRole(s, tenant)),
       };
     });
   }
@@ -1045,7 +1543,7 @@ export class CommerceService {
       if (!sale) {
         throw new ApiError(404, 'NOT_FOUND', 'Sale not found.');
       }
-      return projectSaleForRole(sale, tenant.role);
+      return projectSaleForRole(sale, tenant);
     });
   }
 
@@ -1205,15 +1703,10 @@ export class CommerceService {
     const refundAmountKobo = totalReversedKobo - debtReducedKobo;
     const nextCreditRemainingKobo = creditRemainingKobo - debtReducedKobo;
 
+    // Lock customer upfront when credit balance will be reduced; synced strictly from ledger after sale return persists
+    let lockedCustomerForReturn: CustomerRecord | null = null;
     if (debtReducedKobo > 0n && sale.customerId) {
-      const customer = await tx.lockCustomerById(tenant.businessId, sale.customerId);
-      if (customer) {
-        const curBal = parseMoneyToKobo(customer.outstandingBalance);
-        const nextBal = curBal > debtReducedKobo ? curBal - debtReducedKobo : 0n;
-        await tx.updateCustomer(tenant.businessId, customer.id, {
-          outstandingBalance: formatKobo(nextBal),
-        });
-      }
+      lockedCustomerForReturn = await tx.lockCustomerById(tenant.businessId, sale.customerId);
     }
 
     // Restock sellable items; record damaged returns without increasing sellable stock (D-15)
@@ -1317,6 +1810,17 @@ export class CommerceService {
       saleReturn,
     });
 
+    if (lockedCustomerForReturn) {
+      const synced = await this.computeCustomerLedgerStateInTx(
+        tx,
+        tenant.businessId,
+        lockedCustomerForReturn,
+      );
+      await tx.updateCustomer(tenant.businessId, lockedCustomerForReturn.id, {
+        outstandingBalance: formatKobo(synced.computedLedgerBalanceKobo),
+      });
+    }
+
     await tx.recordAudit({
       businessId: tenant.businessId,
       actorUserId: tenant.userId,
@@ -1337,16 +1841,153 @@ export class CommerceService {
   }
 
   // ==========================================================================
-  // 5. Customers & Debt Payments
+  // 5. Customers, Ledger-Derived Debt, Repayments, Adjustments & Reminders
   // ==========================================================================
+
+  private async computeCustomerLedgerStateInTx(
+    tx: CommerceTx,
+    businessId: string,
+    customer: CustomerRecord,
+  ): Promise<{
+    sales: SaleRecord[];
+    openCreditSales: SaleRecord[];
+    debtPayments: CustomerDebtPaymentRecord[];
+    debtAdjustments: CustomerDebtAdjustmentRecord[];
+    totalCreditSalesKobo: bigint;
+    totalReturnDebtReductionsKobo: bigint;
+    totalPostedRepaymentsKobo: bigint;
+    totalApprovedCreditsKobo: bigint;
+    computedLedgerBalanceKobo: bigint;
+    sumOpenInvoicesKobo: bigint;
+    reconciliation: CustomerLedgerReconciliation;
+  }> {
+    const [salesPage, debtPayments, debtAdjustments] = await Promise.all([
+      tx.listSales(businessId, { customerId: customer.id, limit: 10_000, offset: 0 }),
+      tx.listDebtPaymentsForCustomer(businessId, customer.id),
+      tx.listDebtAdjustmentsForCustomer(businessId, customer.id),
+    ]);
+
+    let totalCreditSalesKobo = 0n;
+    let totalReturnDebtReductionsKobo = 0n;
+    let sumOpenInvoicesKobo = 0n;
+    const openCreditSales: SaleRecord[] = [];
+
+    for (const sale of salesPage.items) {
+      totalCreditSalesKobo += parseMoneyToKobo(sale.creditAmount, 'creditAmount');
+      for (const ret of sale.returns) {
+        totalReturnDebtReductionsKobo += parseMoneyToKobo(
+          ret.debtReducedAmount,
+          'debtReducedAmount',
+        );
+      }
+      if (sale.status !== 'voided') {
+        const rem = parseMoneyToKobo(sale.creditRemaining, 'creditRemaining');
+        if (rem > 0n) {
+          sumOpenInvoicesKobo += rem;
+          openCreditSales.push(sale);
+        }
+      }
+    }
+
+    openCreditSales.sort((a, b) => a.soldAt.localeCompare(b.soldAt));
+
+    let totalPostedRepaymentsKobo = 0n;
+    for (const payment of debtPayments) {
+      if (payment.status === 'posted') {
+        totalPostedRepaymentsKobo += parseMoneyToKobo(payment.amount, 'payment.amount');
+      }
+    }
+
+    let totalApprovedCreditsKobo = 0n;
+    for (const adj of debtAdjustments) {
+      if (adj.status === 'posted') {
+        totalApprovedCreditsKobo += parseMoneyToKobo(adj.amount, 'adjustment.amount');
+      }
+    }
+
+    const rawLedgerKobo =
+      totalCreditSalesKobo -
+      totalReturnDebtReductionsKobo -
+      totalPostedRepaymentsKobo -
+      totalApprovedCreditsKobo;
+    const computedLedgerBalanceKobo = rawLedgerKobo > 0n ? rawLedgerKobo : 0n;
+    const recordedCustomerKobo = parseMoneyToKobo(
+      customer.outstandingBalance,
+      'outstandingBalance',
+    );
+
+    const reconciliation: CustomerLedgerReconciliation = {
+      totalCreditSales: formatKobo(totalCreditSalesKobo),
+      totalReturnDebtReductions: formatKobo(totalReturnDebtReductionsKobo),
+      totalPostedRepayments: formatKobo(totalPostedRepaymentsKobo),
+      totalApprovedCredits: formatKobo(totalApprovedCreditsKobo),
+      computedLedgerBalance: formatKobo(computedLedgerBalanceKobo),
+      recordedCustomerBalance: formatKobo(recordedCustomerKobo),
+      sumOpenInvoices: formatKobo(sumOpenInvoicesKobo),
+      isReconciled:
+        rawLedgerKobo >= 0n &&
+        computedLedgerBalanceKobo === recordedCustomerKobo &&
+        computedLedgerBalanceKobo === sumOpenInvoicesKobo,
+    };
+
+    return {
+      sales: salesPage.items,
+      openCreditSales,
+      debtPayments,
+      debtAdjustments,
+      totalCreditSalesKobo,
+      totalReturnDebtReductionsKobo,
+      totalPostedRepaymentsKobo,
+      totalApprovedCreditsKobo,
+      computedLedgerBalanceKobo,
+      sumOpenInvoicesKobo,
+      reconciliation,
+    };
+  }
 
   async listCustomers(
     tenant: ActiveTenantMembership,
     opts: { limit: number; offset: number; search?: string; hasDebtOnly?: boolean },
   ) {
-    return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, (tx) =>
-      tx.listCustomers(tenant.businessId, opts),
-    );
+    return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
+      if (opts.hasDebtOnly) {
+        const allMatching = await tx.listCustomers(tenant.businessId, {
+          limit: 10_000,
+          offset: 0,
+          search: opts.search,
+          hasDebtOnly: false,
+        });
+        const ledgerCustomers: CustomerRecord[] = [];
+        for (const customer of allMatching.items) {
+          const ledger = await this.computeCustomerLedgerStateInTx(tx, tenant.businessId, customer);
+          if (ledger.computedLedgerBalanceKobo > 0n) {
+            ledgerCustomers.push({
+              ...customer,
+              outstandingBalance: ledger.reconciliation.computedLedgerBalance,
+            });
+          }
+        }
+        return {
+          total: ledgerCustomers.length,
+          items: ledgerCustomers.slice(opts.offset, opts.offset + opts.limit),
+        };
+      }
+
+      const page = await tx.listCustomers(tenant.businessId, opts);
+      const items = await Promise.all(
+        page.items.map(async (customer) => {
+          const ledger = await this.computeCustomerLedgerStateInTx(tx, tenant.businessId, customer);
+          return {
+            ...customer,
+            outstandingBalance: ledger.reconciliation.computedLedgerBalance,
+          };
+        }),
+      );
+      return {
+        total: page.total,
+        items,
+      };
+    });
   }
 
   async listBusinessDebtPayments(
@@ -1370,15 +2011,308 @@ export class CommerceService {
       if (!customer) {
         throw new ApiError(404, 'NOT_FOUND', 'Customer not found.');
       }
-      const openCreditSales = await tx.listOpenCreditSalesForCustomer(
-        tenant.businessId,
-        customerId,
-      );
-      const debtPayments = await tx.listDebtPaymentsForCustomer(tenant.businessId, customerId);
+      const [ledger, reminders] = await Promise.all([
+        this.computeCustomerLedgerStateInTx(tx, tenant.businessId, customer),
+        tx.listCustomerReminders(tenant.businessId, customerId),
+      ]);
+
+      const saleNumberById = new Map(ledger.sales.map((s) => [s.id, s.saleNumber]));
+
+      const enrichedPayments = ledger.debtPayments.map((p) => ({
+        ...p,
+        allocations: p.allocations.map((a) => ({
+          ...a,
+          saleNumber: saleNumberById.get(a.saleId) ?? a.saleId.slice(0, 8),
+        })),
+      }));
+
+      const enrichedAdjustments = ledger.debtAdjustments.map((adj) => ({
+        ...adj,
+        allocations: adj.allocations.map((a) => ({
+          ...a,
+          saleNumber: saleNumberById.get(a.saleId) ?? a.saleId.slice(0, 8),
+        })),
+      }));
+
       return {
-        customer,
-        openCreditSales: openCreditSales.map((s) => projectSaleForRole(s, tenant.role)),
-        debtPayments,
+        customer: {
+          ...customer,
+          outstandingBalance: ledger.reconciliation.computedLedgerBalance,
+        },
+        openCreditSales: ledger.openCreditSales.map((s) => projectSaleForRole(s, tenant)),
+        purchaseHistory: ledger.sales.map((s) => projectSaleForRole(s, tenant)),
+        debtPayments: enrichedPayments,
+        debtAdjustments: enrichedAdjustments,
+        reminders,
+        reconciliation: ledger.reconciliation,
+      };
+    });
+  }
+
+  async getCustomerStatement(
+    tenant: ActiveTenantMembership,
+    customerId: string,
+    query: z.infer<typeof CustomerStatementQuerySchema>,
+  ): Promise<CustomerStatementReport> {
+    return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
+      const [cfg, customer] = await Promise.all([
+        tx.getBusinessConfig(tenant.businessId),
+        tx.getCustomerById(tenant.businessId, customerId),
+      ]);
+      if (!customer) {
+        throw new ApiError(404, 'NOT_FOUND', 'Customer not found.');
+      }
+
+      const fromIso = query.from
+        ? /^\d{4}-\d{2}-\d{2}$/.test(query.from)
+          ? `${query.from}T00:00:00.000Z`
+          : new Date(query.from).toISOString()
+        : undefined;
+      const toIso = query.to
+        ? /^\d{4}-\d{2}-\d{2}$/.test(query.to)
+          ? `${query.to}T23:59:59.999Z`
+          : new Date(query.to).toISOString()
+        : undefined;
+      if (fromIso && toIso && fromIso > toIso) {
+        throw new ApiError(
+          400,
+          'VALIDATION_ERROR',
+          'Statement start date cannot be after end date.',
+        );
+      }
+
+      const ledger = await this.computeCustomerLedgerStateInTx(tx, tenant.businessId, customer);
+      const saleNumberById = new Map(ledger.sales.map((s) => [s.id, s.saleNumber]));
+
+      type RawLedgerEvent = {
+        id: string;
+        entryType: CustomerStatementEntry['entryType'];
+        occurredAt: string;
+        sortRank: number;
+        referenceNumber: string;
+        description: string;
+        debitKobo: bigint;
+        creditKobo: bigint;
+        affectsDebt: boolean;
+        saleTotalAmount?: string;
+        method?: string;
+        status?: string;
+        allocations?: CustomerStatementAllocationRef[];
+      };
+
+      const rawEvents: RawLedgerEvent[] = [];
+
+      for (const sale of ledger.sales) {
+        const creditKobo = parseMoneyToKobo(sale.creditAmount, 'creditAmount');
+        if (creditKobo > 0n) {
+          rawEvents.push({
+            id: `sale-${sale.id}`,
+            entryType: 'credit_sale',
+            occurredAt: sale.soldAt,
+            sortRank: 1,
+            referenceNumber: sale.saleNumber,
+            description:
+              parseMoneyToKobo(sale.amountPaid) > 0n &&
+              parseMoneyToKobo(sale.totalAmount) > creditKobo
+                ? `Credit sale (${sale.saleNumber}) — credit portion of ${sale.totalAmount}`
+                : `Credit sale (${sale.saleNumber})`,
+            debitKobo: creditKobo,
+            creditKobo: 0n,
+            affectsDebt: true,
+            saleTotalAmount: sale.totalAmount,
+            status: sale.status,
+          });
+        } else {
+          rawEvents.push({
+            id: `sale-${sale.id}`,
+            entryType: 'cash_sale',
+            occurredAt: sale.soldAt,
+            sortRank: 1,
+            referenceNumber: sale.saleNumber,
+            description: `Settled sale (${sale.saleNumber})`,
+            debitKobo: 0n,
+            creditKobo: 0n,
+            affectsDebt: false,
+            saleTotalAmount: sale.totalAmount,
+            status: sale.status,
+          });
+        }
+
+        for (const ret of sale.returns) {
+          const debtReducedKobo = parseMoneyToKobo(ret.debtReducedAmount, 'debtReducedAmount');
+          if (debtReducedKobo > 0n) {
+            rawEvents.push({
+              id: `ret-${ret.id}`,
+              entryType: 'sale_return_credit_reduction',
+              occurredAt: ret.createdAt,
+              sortRank: 2,
+              referenceNumber: sale.saleNumber,
+              description: `${ret.returnType === 'full_void' ? 'Sale void' : 'Sale return'} credit reduction: ${ret.reason}`,
+              debitKobo: 0n,
+              creditKobo: debtReducedKobo,
+              affectsDebt: true,
+              status: ret.returnType,
+            });
+          }
+        }
+      }
+
+      for (const payment of ledger.debtPayments) {
+        const amountKobo = parseMoneyToKobo(payment.amount, 'payment.amount');
+        const allocRefs: CustomerStatementAllocationRef[] = payment.allocations.map((a) => ({
+          saleId: a.saleId,
+          saleNumber: saleNumberById.get(a.saleId) ?? a.saleId.slice(0, 8),
+          allocatedAmount: a.allocatedAmount,
+        }));
+        const refNum = payment.receipt?.receiptNumber ?? `DBT-${payment.id.slice(0, 8)}`;
+
+        rawEvents.push({
+          id: `pay-${payment.id}`,
+          entryType: 'debt_payment',
+          occurredAt: payment.paidAt,
+          sortRank: 3,
+          referenceNumber: refNum,
+          description: payment.referenceNote
+            ? `Debt repayment (${payment.method.replace('_', ' ')}) — ${payment.referenceNote}`
+            : `Debt repayment (${payment.method.replace('_', ' ')})`,
+          debitKobo: 0n,
+          creditKobo: amountKobo,
+          affectsDebt: true,
+          method: payment.method,
+          status: payment.status,
+          allocations: allocRefs,
+        });
+
+        if (payment.status === 'reversed' && payment.reversedAt) {
+          rawEvents.push({
+            id: `pay-rev-${payment.id}`,
+            entryType: 'debt_payment_reversal',
+            occurredAt: payment.reversedAt,
+            sortRank: 4,
+            referenceNumber: refNum,
+            description: `Repayment reversal: ${payment.reversalReason ?? 'Audited reversal'}`,
+            debitKobo: amountKobo,
+            creditKobo: 0n,
+            affectsDebt: true,
+            method: payment.method,
+            status: 'reversed',
+            allocations: allocRefs,
+          });
+        }
+      }
+
+      for (const adj of ledger.debtAdjustments) {
+        const amountKobo = parseMoneyToKobo(adj.amount, 'adjustment.amount');
+        const allocRefs: CustomerStatementAllocationRef[] = adj.allocations.map((a) => ({
+          saleId: a.saleId,
+          saleNumber: saleNumberById.get(a.saleId) ?? a.saleId.slice(0, 8),
+          allocatedAmount: a.allocatedAmount,
+        }));
+        const label = adj.adjustmentType.replace(/_/g, ' ');
+        const refNum = adj.referenceNote ?? `ADJ-${adj.id.slice(0, 8)}`;
+
+        rawEvents.push({
+          id: `adj-${adj.id}`,
+          entryType: 'debt_adjustment',
+          occurredAt: adj.appliedAt,
+          sortRank: 3,
+          referenceNumber: refNum,
+          description: `Approved ${label}: ${adj.reason}`,
+          debitKobo: 0n,
+          creditKobo: amountKobo,
+          affectsDebt: true,
+          status: adj.status,
+          allocations: allocRefs,
+        });
+
+        if (adj.status === 'reversed' && adj.reversedAt) {
+          rawEvents.push({
+            id: `adj-rev-${adj.id}`,
+            entryType: 'debt_adjustment_reversal',
+            occurredAt: adj.reversedAt,
+            sortRank: 4,
+            referenceNumber: refNum,
+            description: `Adjustment reversal (${label}): ${adj.reversalReason ?? 'Audited reversal'}`,
+            debitKobo: amountKobo,
+            creditKobo: 0n,
+            affectsDebt: true,
+            status: 'reversed',
+            allocations: allocRefs,
+          });
+        }
+      }
+
+      rawEvents.sort((a, b) => {
+        const cmp = a.occurredAt.localeCompare(b.occurredAt);
+        if (cmp !== 0) return cmp;
+        if (a.sortRank !== b.sortRank) return a.sortRank - b.sortRank;
+        return a.id.localeCompare(b.id);
+      });
+
+      let runningKobo = 0n;
+      let openingBalanceKobo = 0n;
+      let totalDebitsInPeriodKobo = 0n;
+      let totalCreditsInPeriodKobo = 0n;
+      const entries: CustomerStatementEntry[] = [];
+
+      for (const ev of rawEvents) {
+        if (fromIso && ev.occurredAt < fromIso) {
+          if (ev.affectsDebt) {
+            runningKobo += ev.debitKobo - ev.creditKobo;
+          }
+          openingBalanceKobo = runningKobo;
+          continue;
+        }
+        if (toIso && ev.occurredAt > toIso) {
+          continue;
+        }
+        if (ev.affectsDebt) {
+          runningKobo += ev.debitKobo - ev.creditKobo;
+          totalDebitsInPeriodKobo += ev.debitKobo;
+          totalCreditsInPeriodKobo += ev.creditKobo;
+        }
+        entries.push({
+          id: ev.id,
+          entryType: ev.entryType,
+          occurredAt: ev.occurredAt,
+          referenceNumber: ev.referenceNumber,
+          description: ev.description,
+          debit: formatKobo(ev.debitKobo),
+          credit: formatKobo(ev.creditKobo),
+          runningBalance: formatKobo(runningKobo > 0n ? runningKobo : 0n),
+          affectsDebt: ev.affectsDebt,
+          saleTotalAmount: ev.saleTotalAmount,
+          method: ev.method,
+          status: ev.status,
+          allocations: ev.allocations,
+        });
+      }
+
+      return {
+        businessName: cfg?.businessName ?? tenant.businessName,
+        currencyCode: cfg?.currencyCode ?? 'NGN',
+        generatedAt: new Date().toISOString(),
+        from: fromIso ?? null,
+        to: toIso ?? null,
+        customer: {
+          ...customer,
+          outstandingBalance: ledger.reconciliation.computedLedgerBalance,
+        },
+        openingBalance: formatKobo(openingBalanceKobo > 0n ? openingBalanceKobo : 0n),
+        closingBalance: formatKobo(runningKobo > 0n ? runningKobo : 0n),
+        totalDebitsInPeriod: formatKobo(totalDebitsInPeriodKobo),
+        totalCreditsInPeriod: formatKobo(totalCreditsInPeriodKobo),
+        reconciliation: ledger.reconciliation,
+        openCreditSales: ledger.openCreditSales.map((s) => ({
+          saleId: s.id,
+          saleNumber: s.saleNumber,
+          soldAt: s.soldAt,
+          totalAmount: s.totalAmount,
+          creditAmount: s.creditAmount,
+          creditRemaining: s.creditRemaining,
+          paymentStatus: s.paymentStatus,
+        })),
+        entries,
       };
     });
   }
@@ -1387,6 +2321,18 @@ export class CommerceService {
     tenant: ActiveTenantMembership,
     input: z.infer<typeof CreateCustomerSchema>,
   ) {
+    if (
+      input.creditLimit !== undefined &&
+      input.creditLimit !== null &&
+      !tenantHasPermission(tenant, 'sales.authorize_credit_override')
+    ) {
+      throw new ApiError(
+        403,
+        'PERMISSION_DENIED',
+        'Assigning a customer credit limit requires authorized credit-override permission.',
+      );
+    }
+
     return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
       const now = new Date().toISOString();
       const customer = await tx.insertCustomer({
@@ -1413,7 +2359,7 @@ export class CommerceService {
         action: 'customer.created',
         entityType: 'customer',
         entityId: customer.id,
-        metadata: { fullName: customer.fullName },
+        metadata: { fullName: customer.fullName, creditLimit: customer.creditLimit },
       });
 
       return customer;
@@ -1425,7 +2371,23 @@ export class CommerceService {
     customerId: string,
     input: z.infer<typeof UpdateCustomerSchema>,
   ) {
+    if (
+      (input.creditLimit !== undefined || input.isActive !== undefined) &&
+      !tenantHasPermission(tenant, 'sales.authorize_credit_override')
+    ) {
+      throw new ApiError(
+        403,
+        'PERMISSION_DENIED',
+        'Modifying credit limits or deactivating customer accounts requires authorized credit-override permission.',
+      );
+    }
+
     return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
+      const existing = await tx.lockCustomerById(tenant.businessId, customerId);
+      if (!existing) {
+        throw new ApiError(404, 'NOT_FOUND', 'Customer not found.');
+      }
+
       const patch: Partial<CustomerRecord> = {};
       if (input.fullName !== undefined) patch.fullName = input.fullName;
       if (input.phone !== undefined) patch.phone = input.phone;
@@ -1451,7 +2413,11 @@ export class CommerceService {
         action: 'customer.updated',
         entityType: 'customer',
         entityId: updated.id,
-        metadata: { isActive: updated.isActive },
+        metadata: {
+          changedFields: Object.keys(patch),
+          creditLimit: updated.creditLimit,
+          isActive: updated.isActive,
+        },
       });
 
       return updated;
@@ -1466,13 +2432,14 @@ export class CommerceService {
     paidAt?: string,
   ): Promise<CustomerDebtPaymentRecord> {
     const cfg = await tx.getBusinessConfig(tenant.businessId);
-    const customer = await tx.getCustomerById(tenant.businessId, customerId);
+    const customer = await tx.lockCustomerById(tenant.businessId, customerId);
     if (!customer) {
       throw new ApiError(404, 'NOT_FOUND', 'Customer not found.');
     }
 
+    const ledgerBefore = await this.computeCustomerLedgerStateInTx(tx, tenant.businessId, customer);
     const paymentAmountKobo = parseMoneyToKobo(input.amount, 'amount');
-    const outstandingKobo = parseMoneyToKobo(customer.outstandingBalance, 'outstandingBalance');
+    const outstandingKobo = ledgerBefore.computedLedgerBalanceKobo;
 
     if (outstandingKobo <= 0n) {
       throw new ApiError(400, 'VALIDATION_ERROR', 'Customer has no outstanding debt balance.');
@@ -1481,19 +2448,33 @@ export class CommerceService {
       throw new ApiError(
         400,
         'VALIDATION_ERROR',
-        `Debt payment (${formatKobo(paymentAmountKobo)}) exceeds outstanding balance (${customer.outstandingBalance}).`,
+        `Debt payment (${formatKobo(paymentAmountKobo)}) exceeds ledger outstanding balance (${formatKobo(outstandingKobo)}). Overpayments are blocked by business policy.`,
       );
     }
 
     const openSales = await tx.listOpenCreditSalesForCustomer(tenant.businessId, customerId);
-    const targetSales =
-      input.saleIds && input.saleIds.length > 0
-        ? openSales.filter((s) => input.saleIds!.includes(s.id))
-        : openSales;
+    let targetSales = openSales;
+    if (input.saleIds && input.saleIds.length > 0) {
+      const requestedIds = new Set(input.saleIds);
+      const matched = openSales.filter((s) => requestedIds.has(s.id));
+      if (matched.length !== requestedIds.size) {
+        throw new ApiError(
+          400,
+          'VALIDATION_ERROR',
+          'One or more specified invoices are not open credit sales for this customer.',
+        );
+      }
+      targetSales = matched;
+    }
 
     const now = paidAt ?? new Date().toISOString();
     const debtPaymentId = randomUUID();
     const allocations: DebtAllocationRecord[] = [];
+    const receiptAllocations: Array<{
+      saleId: string;
+      saleNumber: string;
+      allocatedAmount: string;
+    }> = [];
     let remainingToAllocate = paymentAmountKobo;
 
     for (const sale of targetSales) {
@@ -1519,6 +2500,11 @@ export class CommerceService {
         allocatedAmount: formatKobo(applied),
         createdAt: now,
       });
+      receiptAllocations.push({
+        saleId: sale.id,
+        saleNumber: sale.saleNumber,
+        allocatedAmount: formatKobo(applied),
+      });
 
       remainingToAllocate -= applied;
     }
@@ -1531,12 +2517,8 @@ export class CommerceService {
       );
     }
 
-    const nextCustomerBal = outstandingKobo - paymentAmountKobo;
-    await tx.updateCustomer(tenant.businessId, customer.id, {
-      outstandingBalance: formatKobo(nextCustomerBal),
-    });
-
     const receiptNumber = await tx.nextReceiptNumber(tenant.businessId, 'DBT', utcDateKey());
+    const projectedBalanceKobo = outstandingKobo - paymentAmountKobo;
     const receipt: ReceiptRecord = {
       id: randomUUID(),
       businessId: tenant.businessId,
@@ -1551,12 +2533,9 @@ export class CommerceService {
         customerName: customer.fullName,
         amountPaid: formatKobo(paymentAmountKobo),
         method: input.method,
-        previousBalance: customer.outstandingBalance,
-        newBalance: formatKobo(nextCustomerBal),
-        allocations: allocations.map((a) => ({
-          saleId: a.saleId,
-          allocatedAmount: a.allocatedAmount,
-        })),
+        previousBalance: formatKobo(outstandingKobo),
+        newBalance: formatKobo(projectedBalanceKobo),
+        allocations: receiptAllocations,
         issuedAt: now,
       },
       issuedBy: tenant.userId,
@@ -1581,6 +2560,11 @@ export class CommerceService {
     });
     await tx.insertReceipt(receipt);
 
+    const ledgerAfter = await this.computeCustomerLedgerStateInTx(tx, tenant.businessId, customer);
+    await tx.updateCustomer(tenant.businessId, customer.id, {
+      outstandingBalance: formatKobo(ledgerAfter.computedLedgerBalanceKobo),
+    });
+
     await tx.recordAudit({
       businessId: tenant.businessId,
       actorUserId: tenant.userId,
@@ -1592,7 +2576,8 @@ export class CommerceService {
         customerId: customer.id,
         amount: payment.amount,
         method: payment.method,
-        newBalance: formatKobo(nextCustomerBal),
+        allocations: receiptAllocations,
+        newBalance: formatKobo(ledgerAfter.computedLedgerBalanceKobo),
       },
     });
 
@@ -1615,7 +2600,20 @@ export class CommerceService {
     paymentId: string,
     input: z.infer<typeof ReverseFinancialRecordSchema>,
   ) {
+    if (!tenantHasPermission(tenant, 'debts.reverse')) {
+      throw new ApiError(
+        403,
+        'PERMISSION_DENIED',
+        'Reversing posted debt payments requires authorized debt-reversal permission.',
+      );
+    }
+
     return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
+      const customer = await tx.lockCustomerById(tenant.businessId, customerId);
+      if (!customer) {
+        throw new ApiError(404, 'NOT_FOUND', 'Customer not found.');
+      }
+
       const payment = await tx.getDebtPaymentById(tenant.businessId, customerId, paymentId);
       if (!payment) {
         throw new ApiError(404, 'NOT_FOUND', 'Debt payment not found.');
@@ -1624,37 +2622,71 @@ export class CommerceService {
         throw new ApiError(409, 'DUPLICATE_TRANSACTION', 'Debt payment is already reversed.');
       }
 
-      const customer = await tx.getCustomerById(tenant.businessId, customerId);
-      if (!customer) {
-        throw new ApiError(404, 'NOT_FOUND', 'Customer not found.');
-      }
+      // Verify allocated sales can safely accept bounded restoration before mutating
+      const salesToRestore: Array<{
+        saleId: string;
+        restoredPaid: bigint;
+        restoredRem: bigint;
+        paymentStatus: SaleRecord['paymentStatus'];
+      }> = [];
 
-      // Restore allocated credit balances on each sale
       for (const alloc of payment.allocations) {
         const sale = await tx.getSaleById(tenant.businessId, alloc.saleId);
         if (!sale) continue;
+        if (sale.status === 'voided') {
+          throw new ApiError(
+            409,
+            'CONFLICT',
+            `Cannot reverse repayment because allocated invoice ${sale.saleNumber} has already been voided.`,
+          );
+        }
         const allocKobo = parseMoneyToKobo(alloc.allocatedAmount);
-        const restoredRem = parseMoneyToKobo(sale.creditRemaining) + allocKobo;
+        const returnDebtReducedKobo = sale.returns.reduce(
+          (sum, r) => sum + parseMoneyToKobo(r.debtReducedAmount, 'debtReducedAmount'),
+          0n,
+        );
+        const creditOriginalKobo = parseMoneyToKobo(sale.creditAmount, 'creditAmount');
+        const maxRestorableCreditKobo =
+          creditOriginalKobo > returnDebtReducedKobo
+            ? creditOriginalKobo - returnDebtReducedKobo
+            : 0n;
+        const candidateRem = parseMoneyToKobo(sale.creditRemaining) + allocKobo;
+        const restoredRem =
+          candidateRem > maxRestorableCreditKobo ? maxRestorableCreditKobo : candidateRem;
         const paidNow = parseMoneyToKobo(sale.amountPaid);
         const restoredPaid = paidNow > allocKobo ? paidNow - allocKobo : 0n;
-        await tx.updateSaleCreditPayment(tenant.businessId, sale.id, {
-          amountPaid: formatKobo(restoredPaid),
-          creditRemaining: formatKobo(restoredRem),
-          paymentStatus: restoredPaid > 0n ? 'partial' : 'unpaid',
+        const paymentStatus: SaleRecord['paymentStatus'] =
+          restoredRem === 0n
+            ? 'paid'
+            : restoredPaid > 0n || restoredRem < maxRestorableCreditKobo
+              ? 'partial'
+              : 'unpaid';
+        salesToRestore.push({
+          saleId: sale.id,
+          restoredPaid,
+          restoredRem,
+          paymentStatus,
         });
       }
 
-      const restoredBal =
-        parseMoneyToKobo(customer.outstandingBalance) + parseMoneyToKobo(payment.amount);
-      await tx.updateCustomer(tenant.businessId, customer.id, {
-        outstandingBalance: formatKobo(restoredBal),
-      });
+      for (const item of salesToRestore) {
+        await tx.updateSaleCreditPayment(tenant.businessId, item.saleId, {
+          amountPaid: formatKobo(item.restoredPaid),
+          creditRemaining: formatKobo(item.restoredRem),
+          paymentStatus: item.paymentStatus,
+        });
+      }
 
       const now = new Date().toISOString();
       const reversed = await tx.markDebtPaymentReversed(tenant.businessId, payment.id, {
         reversalReason: input.reason,
         reversedBy: tenant.userId,
         reversedAt: now,
+      });
+
+      const ledgerAfter = await this.computeCustomerLedgerStateInTx(tx, tenant.businessId, customer);
+      await tx.updateCustomer(tenant.businessId, customer.id, {
+        outstandingBalance: formatKobo(ledgerAfter.computedLedgerBalanceKobo),
       });
 
       await tx.recordAudit({
@@ -1664,10 +2696,386 @@ export class CommerceService {
         action: 'debt_payment.reversed',
         entityType: 'customer_debt_payment',
         entityId: payment.id,
-        metadata: { customerId, amount: payment.amount, reason: input.reason },
+        metadata: {
+          customerId,
+          amount: payment.amount,
+          reason: input.reason,
+          restoredBalance: formatKobo(ledgerAfter.computedLedgerBalanceKobo),
+        },
       });
 
       return reversed;
+    });
+  }
+
+  async createCustomerDebtAdjustment(
+    tenant: ActiveTenantMembership,
+    customerId: string,
+    input: z.infer<typeof CreateCustomerDebtAdjustmentSchema>,
+  ): Promise<CustomerDebtAdjustmentRecord> {
+    if (!tenantHasPermission(tenant, 'debts.approve_adjustment')) {
+      throw new ApiError(
+        403,
+        'PERMISSION_DENIED',
+        'Posting customer credits or debt adjustments requires authorized debt-adjustment approval.',
+      );
+    }
+
+    return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
+      const customer = await tx.lockCustomerById(tenant.businessId, customerId);
+      if (!customer) {
+        throw new ApiError(404, 'NOT_FOUND', 'Customer not found.');
+      }
+
+      const ledgerBefore = await this.computeCustomerLedgerStateInTx(
+        tx,
+        tenant.businessId,
+        customer,
+      );
+      const amountKobo = parseMoneyToKobo(input.amount, 'amount');
+      const outstandingKobo = ledgerBefore.computedLedgerBalanceKobo;
+
+      if (outstandingKobo <= 0n) {
+        throw new ApiError(
+          400,
+          'VALIDATION_ERROR',
+          'Customer has no outstanding debt balance to adjust.',
+        );
+      }
+      if (amountKobo > outstandingKobo) {
+        throw new ApiError(
+          400,
+          'VALIDATION_ERROR',
+          `Credit adjustment (${formatKobo(amountKobo)}) exceeds ledger outstanding balance (${formatKobo(outstandingKobo)}).`,
+        );
+      }
+
+      const openSales = await tx.listOpenCreditSalesForCustomer(tenant.businessId, customerId);
+      let targetSales = openSales;
+      if (input.saleIds && input.saleIds.length > 0) {
+        const requestedIds = new Set(input.saleIds);
+        const matched = openSales.filter((s) => requestedIds.has(s.id));
+        if (matched.length !== requestedIds.size) {
+          throw new ApiError(
+            400,
+            'VALIDATION_ERROR',
+            'One or more specified invoices are not open credit sales for this customer.',
+          );
+        }
+        targetSales = matched;
+      }
+
+      const now = new Date().toISOString();
+      const adjustmentId = randomUUID();
+      const allocations: DebtAdjustmentAllocationRecord[] = [];
+      let remainingToAllocate = amountKobo;
+
+      for (const sale of targetSales) {
+        if (remainingToAllocate <= 0n) break;
+        const saleRem = parseMoneyToKobo(sale.creditRemaining);
+        if (saleRem <= 0n) continue;
+
+        const applied = saleRem < remainingToAllocate ? saleRem : remainingToAllocate;
+        const nextSaleRem = saleRem - applied;
+        // Credit adjustment reduces open receivable without inflating cash amountPaid
+        await tx.updateSaleCreditPayment(tenant.businessId, sale.id, {
+          amountPaid: sale.amountPaid,
+          creditRemaining: formatKobo(nextSaleRem),
+          paymentStatus:
+            nextSaleRem === 0n
+              ? 'paid'
+              : parseMoneyToKobo(sale.amountPaid) > 0n
+                ? 'partial'
+                : 'unpaid',
+        });
+
+        allocations.push({
+          id: randomUUID(),
+          businessId: tenant.businessId,
+          adjustmentId,
+          saleId: sale.id,
+          allocatedAmount: formatKobo(applied),
+          createdAt: now,
+        });
+
+        remainingToAllocate -= applied;
+      }
+
+      if (remainingToAllocate > 0n) {
+        throw new ApiError(
+          400,
+          'VALIDATION_ERROR',
+          'Specified credit sales do not cover the full adjustment amount.',
+        );
+      }
+
+      const adjustment = await tx.insertDebtAdjustment({
+        id: adjustmentId,
+        businessId: tenant.businessId,
+        customerId: customer.id,
+        adjustmentType: input.adjustmentType,
+        amount: formatKobo(amountKobo),
+        reason: input.reason,
+        referenceNote: input.referenceNote ?? null,
+        status: 'posted',
+        reversalReason: null,
+        reversedBy: null,
+        reversedAt: null,
+        authorizedBy: tenant.userId,
+        appliedAt: now,
+        allocations,
+      });
+
+      const ledgerAfter = await this.computeCustomerLedgerStateInTx(tx, tenant.businessId, customer);
+      await tx.updateCustomer(tenant.businessId, customer.id, {
+        outstandingBalance: formatKobo(ledgerAfter.computedLedgerBalanceKobo),
+      });
+
+      await tx.recordAudit({
+        businessId: tenant.businessId,
+        actorUserId: tenant.userId,
+        actorRole: tenant.role,
+        action: 'customer_debt_adjustment.created',
+        entityType: 'customer_debt_adjustment',
+        entityId: adjustment.id,
+        metadata: {
+          customerId: customer.id,
+          adjustmentType: adjustment.adjustmentType,
+          amount: adjustment.amount,
+          reason: adjustment.reason,
+          newBalance: formatKobo(ledgerAfter.computedLedgerBalanceKobo),
+        },
+      });
+
+      return adjustment;
+    });
+  }
+
+  async reverseCustomerDebtAdjustment(
+    tenant: ActiveTenantMembership,
+    customerId: string,
+    adjustmentId: string,
+    input: z.infer<typeof ReverseFinancialRecordSchema>,
+  ): Promise<CustomerDebtAdjustmentRecord | null> {
+    if (!tenantHasPermission(tenant, 'debts.reverse')) {
+      throw new ApiError(
+        403,
+        'PERMISSION_DENIED',
+        'Reversing customer debt adjustments requires authorized debt-reversal permission.',
+      );
+    }
+
+    return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
+      const customer = await tx.lockCustomerById(tenant.businessId, customerId);
+      if (!customer) {
+        throw new ApiError(404, 'NOT_FOUND', 'Customer not found.');
+      }
+
+      const adjustment = await tx.getDebtAdjustmentById(
+        tenant.businessId,
+        customerId,
+        adjustmentId,
+      );
+      if (!adjustment) {
+        throw new ApiError(404, 'NOT_FOUND', 'Debt adjustment not found.');
+      }
+      if (adjustment.status === 'reversed') {
+        throw new ApiError(
+          409,
+          'DUPLICATE_TRANSACTION',
+          'Debt adjustment is already reversed.',
+        );
+      }
+
+      const adjSalesToRestore: Array<{
+        saleId: string;
+        amountPaid: string;
+        restoredRem: bigint;
+        paymentStatus: SaleRecord['paymentStatus'];
+      }> = [];
+
+      for (const alloc of adjustment.allocations) {
+        const sale = await tx.getSaleById(tenant.businessId, alloc.saleId);
+        if (!sale) continue;
+        if (sale.status === 'voided') {
+          throw new ApiError(
+            409,
+            'CONFLICT',
+            `Cannot reverse credit adjustment because allocated invoice ${sale.saleNumber} has already been voided.`,
+          );
+        }
+        const allocKobo = parseMoneyToKobo(alloc.allocatedAmount);
+        const returnDebtReducedKobo = sale.returns.reduce(
+          (sum, r) => sum + parseMoneyToKobo(r.debtReducedAmount, 'debtReducedAmount'),
+          0n,
+        );
+        const creditOriginalKobo = parseMoneyToKobo(sale.creditAmount, 'creditAmount');
+        const maxRestorableCreditKobo =
+          creditOriginalKobo > returnDebtReducedKobo
+            ? creditOriginalKobo - returnDebtReducedKobo
+            : 0n;
+        const candidateRem = parseMoneyToKobo(sale.creditRemaining) + allocKobo;
+        const restoredRem =
+          candidateRem > maxRestorableCreditKobo ? maxRestorableCreditKobo : candidateRem;
+        const paidNow = parseMoneyToKobo(sale.amountPaid);
+        const paymentStatus: SaleRecord['paymentStatus'] =
+          restoredRem === 0n
+            ? 'paid'
+            : paidNow > 0n || restoredRem < maxRestorableCreditKobo
+              ? 'partial'
+              : 'unpaid';
+        adjSalesToRestore.push({
+          saleId: sale.id,
+          amountPaid: sale.amountPaid,
+          restoredRem,
+          paymentStatus,
+        });
+      }
+
+      for (const item of adjSalesToRestore) {
+        await tx.updateSaleCreditPayment(tenant.businessId, item.saleId, {
+          amountPaid: item.amountPaid,
+          creditRemaining: formatKobo(item.restoredRem),
+          paymentStatus: item.paymentStatus,
+        });
+      }
+
+      const now = new Date().toISOString();
+      const reversed = await tx.markDebtAdjustmentReversed(tenant.businessId, adjustment.id, {
+        reversalReason: input.reason,
+        reversedBy: tenant.userId,
+        reversedAt: now,
+      });
+
+      const ledgerAfter = await this.computeCustomerLedgerStateInTx(tx, tenant.businessId, customer);
+      await tx.updateCustomer(tenant.businessId, customer.id, {
+        outstandingBalance: formatKobo(ledgerAfter.computedLedgerBalanceKobo),
+      });
+
+      await tx.recordAudit({
+        businessId: tenant.businessId,
+        actorUserId: tenant.userId,
+        actorRole: tenant.role,
+        action: 'customer_debt_adjustment.reversed',
+        entityType: 'customer_debt_adjustment',
+        entityId: adjustment.id,
+        metadata: {
+          customerId: customer.id,
+          amount: adjustment.amount,
+          reason: input.reason,
+          restoredBalance: formatKobo(ledgerAfter.computedLedgerBalanceKobo),
+        },
+      });
+
+      return reversed;
+    });
+  }
+
+  async listCustomerReminders(
+    tenant: ActiveTenantMembership,
+    customerId: string,
+  ): Promise<CustomerReminderRecord[]> {
+    return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
+      const customer = await tx.getCustomerById(tenant.businessId, customerId);
+      if (!customer) {
+        throw new ApiError(404, 'NOT_FOUND', 'Customer not found.');
+      }
+      return tx.listCustomerReminders(tenant.businessId, customerId);
+    });
+  }
+
+  async createCustomerReminder(
+    tenant: ActiveTenantMembership,
+    customerId: string,
+    input: z.infer<typeof CreateCustomerReminderSchema>,
+  ): Promise<CustomerReminderRecord> {
+    return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
+      const [cfg, customer] = await Promise.all([
+        tx.getBusinessConfig(tenant.businessId),
+        tx.getCustomerById(tenant.businessId, customerId),
+      ]);
+      if (!customer) {
+        throw new ApiError(404, 'NOT_FOUND', 'Customer not found.');
+      }
+
+      const ledger = await this.computeCustomerLedgerStateInTx(tx, tenant.businessId, customer);
+      if (ledger.computedLedgerBalanceKobo <= 0n) {
+        throw new ApiError(
+          400,
+          'VALIDATION_ERROR',
+          'Cannot send a payment reminder because this customer has no open debt balance.',
+        );
+      }
+
+      const currency = cfg?.currencyCode ?? 'NGN';
+      const businessName = cfg?.businessName ?? tenant.businessName;
+      const balanceText = `${currency} ${ledger.reconciliation.computedLedgerBalance}`;
+      const invoiceList = ledger.openCreditSales
+        .slice(0, 5)
+        .map((s) => `${s.saleNumber} (${currency} ${s.creditRemaining})`)
+        .join(', ');
+
+      const recipientContact =
+        input.channel === 'email'
+          ? customer.email
+          : input.channel === 'whatsapp' || input.channel === 'sms'
+            ? customer.phone
+            : (customer.phone ?? customer.email);
+
+      const dueLine = input.dueNote ? ` Note: ${input.dueNote}.` : '';
+      const messageText = `Hello ${customer.fullName}, this is a friendly payment reminder from ${businessName}. Your current outstanding balance is ${balanceText} across ${ledger.openCreditSales.length} open invoice(s)${invoiceList ? ` [${invoiceList}]` : ''}.${dueLine} Thank you for your continued patronage.`;
+
+      const now = new Date().toISOString();
+      const reminder = await tx.insertCustomerReminder({
+        id: randomUUID(),
+        businessId: tenant.businessId,
+        customerId: customer.id,
+        channel: input.channel,
+        recipientContact: recipientContact ?? null,
+        outstandingSnapshot: ledger.reconciliation.computedLedgerBalance,
+        openInvoiceCount: ledger.openCreditSales.length,
+        messageText,
+        dueNote: input.dueNote ?? null,
+        sentBy: tenant.userId,
+        sentAt: now,
+      });
+
+      await tx.insertNotification({
+        id: randomUUID(),
+        businessId: tenant.businessId,
+        recipientUserId: tenant.userId,
+        channel: 'in_app',
+        category: 'system',
+        title: `Payment reminder logged: ${customer.fullName}`,
+        body: `Logged ${input.channel.toUpperCase()} reminder for ${balanceText} (${ledger.openCreditSales.length} open invoice(s)).`,
+        metadata: {
+          type: 'customer_payment_reminder',
+          customerId: customer.id,
+          reminderId: reminder.id,
+          channel: reminder.channel,
+          outstandingSnapshot: reminder.outstandingSnapshot,
+        },
+        isRead: false,
+        readAt: null,
+        createdAt: now,
+      });
+
+      await tx.recordAudit({
+        businessId: tenant.businessId,
+        actorUserId: tenant.userId,
+        actorRole: tenant.role,
+        action: 'customer_reminder.created',
+        entityType: 'customer_reminder',
+        entityId: reminder.id,
+        metadata: {
+          customerId: customer.id,
+          channel: reminder.channel,
+          outstandingSnapshot: reminder.outstandingSnapshot,
+          openInvoiceCount: reminder.openInvoiceCount,
+        },
+      });
+
+      return reminder;
     });
   }
 
@@ -1715,6 +3123,7 @@ export class CommerceService {
     opts: {
       limit: number;
       offset: number;
+      search?: string;
       categoryId?: string;
       status?: 'posted' | 'reversed';
       paymentMethod?: 'cash' | 'transfer' | 'pos_card';
@@ -1727,6 +3136,83 @@ export class CommerceService {
     );
   }
 
+  async uploadExpenseAttachment(
+    tenant: ActiveTenantMembership,
+    input: z.infer<typeof UploadExpenseAttachmentSchema>,
+  ): Promise<ExpenseAttachmentSummary> {
+    const safeFileName = sanitizeAttachmentFileName(input.fileName);
+    const cleanedBase64 = input.contentBase64.replace(/\s+/g, '');
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleanedBase64)) {
+      throw new ApiError(400, 'VALIDATION_ERROR', 'Attachment contentBase64 is not valid base64.');
+    }
+    const buffer = Buffer.from(cleanedBase64, 'base64');
+    validateAttachmentMagicBytes(buffer, input.mimeType);
+    const sha256Checksum = createHash('sha256').update(buffer).digest('hex');
+
+    return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
+      if (input.expenseId) {
+        const exp = await tx.getExpenseById(tenant.businessId, input.expenseId);
+        if (!exp) {
+          throw new ApiError(404, 'NOT_FOUND', 'Expense not found.');
+        }
+      }
+
+      const attachmentId = randomUUID();
+      const storagePath = `${tenant.businessId}/expense/${attachmentId}/${safeFileName}`;
+      const inserted = await tx.insertExpenseAttachment({
+        id: attachmentId,
+        businessId: tenant.businessId,
+        expenseId: input.expenseId ?? null,
+        storageBucket: 'festola-attachments',
+        storagePath,
+        fileName: safeFileName,
+        mimeType: input.mimeType,
+        byteSize: buffer.length,
+        sha256Checksum,
+        contentBase64: buffer.toString('base64'),
+        uploadedBy: tenant.userId,
+        createdAt: new Date().toISOString(),
+      });
+
+      await tx.recordAudit({
+        businessId: tenant.businessId,
+        actorUserId: tenant.userId,
+        actorRole: tenant.role,
+        action: 'expense_attachment.uploaded',
+        entityType: 'expense_attachment',
+        entityId: inserted.id,
+        metadata: {
+          expenseId: inserted.expenseId,
+          fileName: inserted.fileName,
+          mimeType: inserted.mimeType,
+          byteSize: inserted.byteSize,
+          sha256Checksum: inserted.sha256Checksum,
+        },
+      });
+
+      return toAttachmentSummary(inserted);
+    });
+  }
+
+  async getExpenseAttachment(
+    tenant: ActiveTenantMembership,
+    attachmentId: string,
+  ): Promise<{ attachment: ExpenseAttachmentSummary; buffer: Buffer }> {
+    return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
+      const record = await tx.getExpenseAttachmentById(tenant.businessId, attachmentId);
+      if (!record) {
+        throw new ApiError(404, 'NOT_FOUND', 'Expense attachment not found.');
+      }
+      if (!record.storagePath.startsWith(`${tenant.businessId}/expense/`)) {
+        throw new ApiError(403, 'PERMISSION_DENIED', 'Attachment does not belong to this business.');
+      }
+      return {
+        attachment: toAttachmentSummary(record),
+        buffer: Buffer.from(record.contentBase64, 'base64'),
+      };
+    });
+  }
+
   async createExpense(
     tenant: ActiveTenantMembership,
     input: z.infer<typeof CreateExpenseSchema>,
@@ -1736,6 +3222,16 @@ export class CommerceService {
       if (!cat) {
         throw new ApiError(404, 'NOT_FOUND', 'Expense category not found.');
       }
+
+      let attachmentSummary: ExpenseAttachmentSummary | null = null;
+      if (input.attachmentId) {
+        const att = await tx.getExpenseAttachmentById(tenant.businessId, input.attachmentId);
+        if (!att) {
+          throw new ApiError(404, 'NOT_FOUND', 'Expense attachment not found.');
+        }
+        attachmentSummary = toAttachmentSummary(att);
+      }
+
       const amtKobo = parseMoneyToKobo(input.amount, 'amount');
       const created = await tx.insertExpense({
         id: randomUUID(),
@@ -1747,13 +3243,20 @@ export class CommerceService {
         description: input.description,
         incurredOn: input.incurredOn,
         attachmentId: input.attachmentId ?? null,
+        attachment: attachmentSummary,
         status: 'posted',
         reversalReason: null,
         reversedBy: null,
         reversedAt: null,
+        correctedFromExpenseId: null,
+        correctedByExpenseId: null,
         recordedBy: tenant.userId,
         createdAt: new Date().toISOString(),
       });
+
+      if (input.attachmentId) {
+        await tx.linkExpenseAttachment(tenant.businessId, input.attachmentId, created.id);
+      }
 
       await tx.recordAudit({
         businessId: tenant.businessId,
@@ -1766,9 +3269,136 @@ export class CommerceService {
           amount: created.amount,
           categoryId: created.categoryId,
           paymentMethod: created.paymentMethod,
+          incurredOn: created.incurredOn,
+          description: created.description,
+          attachmentId: created.attachmentId,
         },
       });
       return created;
+    });
+  }
+
+  async correctExpense(
+    tenant: ActiveTenantMembership,
+    expenseId: string,
+    input: z.infer<typeof CorrectExpenseSchema>,
+  ): Promise<{ originalExpense: ExpenseRecord; correctedExpense: ExpenseRecord }> {
+    return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
+      const existing = await tx.getExpenseById(tenant.businessId, expenseId);
+      if (!existing) {
+        throw new ApiError(404, 'NOT_FOUND', 'Expense not found.');
+      }
+      if (existing.status === 'reversed') {
+        throw new ApiError(
+          409,
+          'DUPLICATE_TRANSACTION',
+          'Reversed or already-corrected expenses cannot be corrected again.',
+        );
+      }
+
+      const cat = await tx.getExpenseCategoryById(tenant.businessId, input.categoryId);
+      if (!cat) {
+        throw new ApiError(404, 'NOT_FOUND', 'Expense category not found.');
+      }
+
+      const nextAttachmentId =
+        input.attachmentId !== undefined ? input.attachmentId : existing.attachmentId;
+      let nextAttachmentSummary: ExpenseAttachmentSummary | null = null;
+      if (nextAttachmentId) {
+        const att = await tx.getExpenseAttachmentById(tenant.businessId, nextAttachmentId);
+        if (!att) {
+          throw new ApiError(404, 'NOT_FOUND', 'Expense attachment not found.');
+        }
+        nextAttachmentSummary = toAttachmentSummary(att);
+      }
+
+      const amtKobo = parseMoneyToKobo(input.amount, 'amount');
+      const now = new Date().toISOString();
+
+      const correctedExpense = await tx.insertExpense({
+        id: randomUUID(),
+        businessId: tenant.businessId,
+        locationId: existing.locationId,
+        categoryId: cat.id,
+        amount: formatKobo(amtKobo),
+        paymentMethod: input.paymentMethod,
+        description: input.description,
+        incurredOn: input.incurredOn,
+        attachmentId: nextAttachmentId ?? null,
+        attachment: nextAttachmentSummary,
+        status: 'posted',
+        reversalReason: null,
+        reversedBy: null,
+        reversedAt: null,
+        correctedFromExpenseId: existing.id,
+        correctedByExpenseId: null,
+        recordedBy: tenant.userId,
+        createdAt: now,
+      });
+
+      if (nextAttachmentId) {
+        await tx.linkExpenseAttachment(tenant.businessId, nextAttachmentId, correctedExpense.id);
+      }
+
+      const originalExpense = await tx.markExpenseReversed(tenant.businessId, existing.id, {
+        reversalReason: `Corrected: ${input.reason}`,
+        reversedBy: tenant.userId,
+        reversedAt: now,
+        correctedByExpenseId: correctedExpense.id,
+      });
+      if (!originalExpense) {
+        throw new ApiError(404, 'NOT_FOUND', 'Expense not found.');
+      }
+
+      await tx.recordAudit({
+        businessId: tenant.businessId,
+        actorUserId: tenant.userId,
+        actorRole: tenant.role,
+        action: 'expense.corrected',
+        entityType: 'expense',
+        entityId: existing.id,
+        metadata: {
+          replacementExpenseId: correctedExpense.id,
+          reason: input.reason,
+          before: {
+            categoryId: existing.categoryId,
+            amount: existing.amount,
+            paymentMethod: existing.paymentMethod,
+            description: existing.description,
+            incurredOn: existing.incurredOn,
+            attachmentId: existing.attachmentId,
+          },
+          after: {
+            categoryId: correctedExpense.categoryId,
+            amount: correctedExpense.amount,
+            paymentMethod: correctedExpense.paymentMethod,
+            description: correctedExpense.description,
+            incurredOn: correctedExpense.incurredOn,
+            attachmentId: correctedExpense.attachmentId,
+          },
+        },
+      });
+
+      await tx.recordAudit({
+        businessId: tenant.businessId,
+        actorUserId: tenant.userId,
+        actorRole: tenant.role,
+        action: 'expense.posted',
+        entityType: 'expense',
+        entityId: correctedExpense.id,
+        metadata: {
+          correctedFromExpenseId: existing.id,
+          reason: input.reason,
+          amount: correctedExpense.amount,
+          categoryId: correctedExpense.categoryId,
+          paymentMethod: correctedExpense.paymentMethod,
+          incurredOn: correctedExpense.incurredOn,
+          description: correctedExpense.description,
+          attachmentId: correctedExpense.attachmentId,
+        },
+      });
+
+      return { originalExpense, correctedExpense };
     });
   }
 
@@ -1798,43 +3428,112 @@ export class CommerceService {
         action: 'expense.reversed',
         entityType: 'expense',
         entityId: expenseId,
-        metadata: { amount: exp.amount, reason: input.reason },
+        metadata: {
+          amount: exp.amount,
+          categoryId: exp.categoryId,
+          incurredOn: exp.incurredOn,
+          reason: input.reason,
+        },
       });
 
       return reversed;
     });
   }
 
+  async getExpenseAuditTrail(tenant: ActiveTenantMembership, expenseId: string) {
+    return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
+      const expense = await tx.getExpenseById(tenant.businessId, expenseId);
+      if (!expense) {
+        throw new ApiError(404, 'NOT_FOUND', 'Expense not found.');
+      }
+
+      const [correctedFromExpense, correctedByExpense] = await Promise.all([
+        expense.correctedFromExpenseId
+          ? tx.getExpenseById(tenant.businessId, expense.correctedFromExpenseId)
+          : Promise.resolve(null),
+        expense.correctedByExpenseId
+          ? tx.getExpenseById(tenant.businessId, expense.correctedByExpenseId)
+          : Promise.resolve(null),
+      ]);
+
+      const entityIds = [expense.id];
+      if (correctedFromExpense) entityIds.push(correctedFromExpense.id);
+      if (correctedByExpense) entityIds.push(correctedByExpense.id);
+
+      const auditLogs = await tx.listEntityAuditLogs(tenant.businessId, 'expense', entityIds);
+      return {
+        expense,
+        correctedFromExpense,
+        correctedByExpense,
+        auditLogs,
+      };
+    });
+  }
+
   // ==========================================================================
-  // 7. Basic Reports & Safe CSV Export (Readable in read_only per D-01)
+  // 7. Authoritative Financial P&L Reports & Safe CSV Export (Readable in read_only per D-01)
   // ==========================================================================
+
+  private normalizeReportDateBounds(from?: string, to?: string): { from?: string; to?: string } {
+    const fromIso = from
+      ? /^\d{4}-\d{2}-\d{2}$/.test(from)
+        ? `${from}T00:00:00.000Z`
+        : new Date(from).toISOString()
+      : undefined;
+    const toIso = to
+      ? /^\d{4}-\d{2}-\d{2}$/.test(to)
+        ? `${to}T23:59:59.999Z`
+        : new Date(to).toISOString()
+      : undefined;
+    if (fromIso && toIso && fromIso > toIso) {
+      throw new ApiError(400, 'VALIDATION_ERROR', 'Report start date cannot be after end date.');
+    }
+    return { from: fromIso, to: toIso };
+  }
 
   async getSummaryReport(
     tenant: ActiveTenantMembership,
     query: z.infer<typeof ReportDateRangeQuerySchema>,
   ) {
+    const bounds = this.normalizeReportDateBounds(query.from, query.to);
     return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
       const salesPage = await tx.listSales(tenant.businessId, {
         limit: 10_000,
         offset: 0,
-        from: query.from,
-        to: query.to,
+        from: bounds.from,
+        to: bounds.to,
       });
       const expensesPage = await tx.listExpenses(tenant.businessId, {
         limit: 10_000,
         offset: 0,
         status: 'posted',
-        from: query.from,
-        to: query.to,
+        from: bounds.from,
+        to: bounds.to,
       });
       const customersPage = await tx.listCustomers(tenant.businessId, {
         limit: 10_000,
         offset: 0,
-        hasDebtOnly: true,
+        hasDebtOnly: false,
       });
 
+      const [debtPaymentsPage, debtAdjustments] = await Promise.all([
+        tx.listBusinessDebtPayments(tenant.businessId, {
+          limit: 10_000,
+          offset: 0,
+          status: 'posted',
+          from: bounds.from,
+          to: bounds.to,
+        }),
+        tx.listBusinessDebtAdjustments(tenant.businessId, {
+          status: 'posted',
+          from: bounds.from,
+          to: bounds.to,
+        }),
+      ]);
+
       let grossSalesKobo = 0n;
-      let returnsTotalKobo = 0n;
+      let discountsKobo = 0n;
+      let returnsExTaxKobo = 0n;
       let cashSalesKobo = 0n;
       let creditSalesKobo = 0n;
       let totalTaxKobo = 0n;
@@ -1842,34 +3541,24 @@ export class CommerceService {
       let completedCount = 0;
 
       for (const sale of salesPage.items) {
-        const saleTotal = parseMoneyToKobo(sale.totalAmount);
-        grossSalesKobo += saleTotal;
-        totalTaxKobo += parseMoneyToKobo(sale.taxAmount);
-        cashSalesKobo += parseMoneyToKobo(sale.amountPaid);
-        creditSalesKobo += parseMoneyToKobo(sale.creditAmount);
+        const f = computeSaleFinancialsKobo(sale);
+        grossSalesKobo += f.grossSalesKobo;
+        discountsKobo += f.discountsKobo;
+        returnsExTaxKobo += f.returnsExTaxKobo;
+        totalTaxKobo += f.netTaxKobo;
+        netCogsKobo += f.adjustedCogsKobo;
+        cashSalesKobo += f.netCashCollectedKobo;
+        creditSalesKobo += f.creditExtendedKobo;
 
         if (sale.status !== 'voided') {
           completedCount += 1;
-          netCogsKobo += parseMoneyToKobo(sale.totalCogs);
-        }
-
-        for (const ret of sale.returns) {
-          returnsTotalKobo += parseMoneyToKobo(ret.totalReversed);
-          if (sale.status !== 'voided') {
-            for (const ri of ret.items) {
-              if (ri.disposition === 'restock') {
-                netCogsKobo -= multiplyQtyByKobo(
-                  parseQtyToMilli(ri.quantityReturned),
-                  parseMoneyToKobo(ri.unitCostSnapshot),
-                );
-              }
-            }
-          }
         }
       }
 
       if (netCogsKobo < 0n) netCogsKobo = 0n;
-      const netSalesKobo = grossSalesKobo - returnsTotalKobo;
+      if (totalTaxKobo < 0n) totalTaxKobo = 0n;
+
+      const netSalesKobo = grossSalesKobo - discountsKobo - returnsExTaxKobo;
       const grossProfitKobo = netSalesKobo - netCogsKobo;
 
       let totalExpensesKobo = 0n;
@@ -1877,24 +3566,42 @@ export class CommerceService {
         totalExpensesKobo += parseMoneyToKobo(exp.amount);
       }
 
-      const netOperatingProfitKobo = grossProfitKobo - totalExpensesKobo;
+      const otherRecognizedCostsKobo = 0n;
+      const netOperatingProfitKobo =
+        grossProfitKobo - totalExpensesKobo - otherRecognizedCostsKobo;
+
+      // Debt repayments & credit adjustments settle receivables and NEVER inflate sales revenue
+      let debtRepaymentsCollectedKobo = 0n;
+      for (const dp of debtPaymentsPage.items) {
+        debtRepaymentsCollectedKobo += parseMoneyToKobo(dp.amount);
+      }
+
+      let approvedCreditAdjustmentsKobo = 0n;
+      for (const adj of debtAdjustments) {
+        approvedCreditAdjustmentsKobo += parseMoneyToKobo(adj.amount);
+      }
 
       let totalOutstandingReceivablesKobo = 0n;
       for (const cust of customersPage.items) {
-        totalOutstandingReceivablesKobo += parseMoneyToKobo(cust.outstandingBalance);
+        const ledger = await this.computeCustomerLedgerStateInTx(tx, tenant.businessId, cust);
+        totalOutstandingReceivablesKobo += ledger.computedLedgerBalanceKobo;
       }
 
       return {
         salesCount: completedCount,
         grossSales: formatKobo(grossSalesKobo),
-        returnsAndVoids: formatKobo(returnsTotalKobo),
+        discounts: formatKobo(discountsKobo),
+        returnsAndVoids: formatKobo(returnsExTaxKobo),
         netSales: formatKobo(netSalesKobo),
         cashCollectedOnSales: formatKobo(cashSalesKobo),
+        debtRepaymentsCollected: formatKobo(debtRepaymentsCollectedKobo),
+        approvedCreditAdjustments: formatKobo(approvedCreditAdjustmentsKobo),
         creditExtended: formatKobo(creditSalesKobo),
         taxCollected: formatKobo(totalTaxKobo),
         cogs: formatKobo(netCogsKobo),
         grossProfit: formatKobo(grossProfitKobo),
         operatingExpenses: formatKobo(totalExpensesKobo),
+        otherRecognizedCosts: formatKobo(otherRecognizedCostsKobo),
         netOperatingProfit: formatKobo(netOperatingProfitKobo),
         outstandingReceivables: formatKobo(totalOutstandingReceivablesKobo),
       };
@@ -1905,23 +3612,34 @@ export class CommerceService {
     tenant: ActiveTenantMembership,
     query: z.infer<typeof ReportDateRangeQuerySchema>,
   ) {
+    const bounds = this.normalizeReportDateBounds(query.from, query.to);
     return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
       const salesPage = await tx.listSales(tenant.businessId, {
         limit: 10_000,
         offset: 0,
-        from: query.from,
-        to: query.to,
+        from: bounds.from,
+        to: bounds.to,
       });
 
-      const byDay = new Map<string, { count: number; grossKobo: bigint; reversedKobo: bigint }>();
+      const byDay = new Map<
+        string,
+        { count: number; grossKobo: bigint; discountsKobo: bigint; returnsKobo: bigint }
+      >();
       for (const s of salesPage.items) {
         const day = s.soldAt.slice(0, 10);
-        const cur = byDay.get(day) ?? { count: 0, grossKobo: 0n, reversedKobo: 0n };
-        cur.count += 1;
-        cur.grossKobo += parseMoneyToKobo(s.totalAmount);
-        for (const r of s.returns) {
-          cur.reversedKobo += parseMoneyToKobo(r.totalReversed);
+        const cur = byDay.get(day) ?? {
+          count: 0,
+          grossKobo: 0n,
+          discountsKobo: 0n,
+          returnsKobo: 0n,
+        };
+        const f = computeSaleFinancialsKobo(s);
+        if (s.status !== 'voided') {
+          cur.count += 1;
         }
+        cur.grossKobo += f.grossSalesKobo;
+        cur.discountsKobo += f.discountsKobo;
+        cur.returnsKobo += f.returnsExTaxKobo;
         byDay.set(day, cur);
       }
 
@@ -1931,7 +3649,7 @@ export class CommerceService {
           date,
           salesCount: stats.count,
           grossSales: formatKobo(stats.grossKobo),
-          netSales: formatKobo(stats.grossKobo - stats.reversedKobo),
+          netSales: formatKobo(stats.grossKobo - stats.discountsKobo - stats.returnsKobo),
         }));
     });
   }
@@ -2168,7 +3886,7 @@ export class CommerceService {
       const customers = await tx.listCustomers(tenant.businessId, {
         limit: 10_000,
         offset: 0,
-        hasDebtOnly: true,
+        hasDebtOnly: false,
       });
 
       const nowMs = Date.now();
@@ -2178,11 +3896,14 @@ export class CommerceService {
         days61to90: 0n,
         days90Plus: 0n,
       };
+      let totalOutstandingKobo = 0n;
 
       const debtors = [];
       for (const c of customers.items) {
-        const openSales = await tx.listOpenCreditSalesForCustomer(tenant.businessId, c.id);
-        for (const s of openSales) {
+        const ledger = await this.computeCustomerLedgerStateInTx(tx, tenant.businessId, c);
+        if (ledger.computedLedgerBalanceKobo <= 0n) continue;
+
+        for (const s of ledger.openCreditSales) {
           const ageDays = Math.floor((nowMs - Date.parse(s.soldAt)) / 86_400_000);
           const rem = parseMoneyToKobo(s.creditRemaining);
           if (ageDays <= 30) buckets.days0to30 += rem;
@@ -2190,16 +3911,19 @@ export class CommerceService {
           else if (ageDays <= 90) buckets.days61to90 += rem;
           else buckets.days90Plus += rem;
         }
+        totalOutstandingKobo += ledger.computedLedgerBalanceKobo;
         debtors.push({
           customerId: c.id,
           fullName: c.fullName,
           phone: c.phone,
-          outstandingBalance: c.outstandingBalance,
-          openInvoiceCount: openSales.length,
+          outstandingBalance: ledger.reconciliation.computedLedgerBalance,
+          openInvoiceCount: ledger.openCreditSales.length,
+          isReconciled: ledger.reconciliation.isReconciled,
         });
       }
 
       return {
+        totalOutstanding: formatKobo(totalOutstandingKobo),
         buckets: {
           days0to30: formatKobo(buckets.days0to30),
           days31to60: formatKobo(buckets.days31to60),
@@ -2582,25 +4306,107 @@ export class CommerceService {
   }
 
   async getSyncBootstrap(tenant: ActiveTenantMembership, deviceId: string) {
-    await this.assertActiveDevice(tenant, deviceId);
+    const device = await this.assertActiveDevice(tenant, deviceId);
     return this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
       const config = await tx.getBusinessConfig(tenant.businessId);
-      const productsPage = await tx.listProducts(tenant.businessId, {
-        limit: 5000,
-        offset: 0,
-        isActive: true,
-      });
-      const customersPage = await tx.listCustomers(tenant.businessId, {
-        limit: 5000,
-        offset: 0,
-      });
+      const canSeeProducts =
+        tenantHasPermission(tenant, 'products.view_selling') ||
+        tenantHasPermission(tenant, 'products.manage') ||
+        tenantHasPermission(tenant, 'inventory.view');
+      const canSeeCustomers =
+        tenantHasPermission(tenant, 'customers.view') ||
+        tenantHasPermission(tenant, 'debts.collect') ||
+        tenantHasPermission(tenant, 'pos.sell');
+      const canSeeExpenses =
+        tenantHasPermission(tenant, 'expenses.view') ||
+        tenantHasPermission(tenant, 'expenses.create');
+
+      const productsPage = canSeeProducts
+        ? await tx.listProducts(tenant.businessId, {
+            limit: 5000,
+            offset: 0,
+            isActive: true,
+          })
+        : { items: [], total: 0 };
+
+      const customersPage = canSeeCustomers
+        ? await tx.listCustomers(tenant.businessId, {
+            limit: 5000,
+            offset: 0,
+          })
+        : { items: [], total: 0 };
+
+      const expenseCategories = canSeeExpenses
+        ? (await tx.listExpenseCategories(tenant.businessId)).filter((c) => c.isActive)
+        : [];
+
+      // Data minimization: strip unnecessary customer PII (email, address) from offline cache
+      const minimizedCustomers = customersPage.items.map((c) => ({
+        id: c.id,
+        businessId: c.businessId,
+        fullName: c.fullName,
+        phone: c.phone,
+        email: null,
+        address: null,
+        creditLimit: c.creditLimit,
+        outstandingBalance: c.outstandingBalance,
+        isActive: c.isActive,
+        createdAt: c.createdAt,
+        updatedAt: c.updatedAt,
+      }));
 
       return {
         syncCursor: new Date().toISOString(),
+        device: {
+          id: device.id,
+          deviceCode: device.deviceCode,
+          status: device.status,
+          offlineExpiresAt: device.offlineExpiresAt,
+        },
         business: config,
-        products: productsPage.items.map((p) => projectProductForRole(p, tenant.role)),
-        customers: customersPage.items,
+        products: productsPage.items.map((p) => projectProductForRole(p, tenant)),
+        customers: minimizedCustomers,
+        expenseCategories,
       };
+    });
+  }
+
+  private getRequiredPermissionForSyncOp(
+    operationType: z.infer<typeof SyncPushSchema>['operations'][number]['operationType'],
+  ): Permission {
+    switch (operationType) {
+      case 'offline_sale':
+        return 'pos.sell';
+      case 'offline_expense':
+        return 'expenses.create';
+      case 'offline_debt_payment':
+        return 'debts.collect';
+      case 'offline_stock_movement':
+        return 'inventory.receive_and_adjust';
+      case 'offline_customer_create':
+        return 'customers.manage';
+    }
+  }
+
+  private async saveSyncOpOutcome(
+    businessId: string,
+    opKey: string,
+    outcome: SyncOperationOutcome,
+  ): Promise<void> {
+    if (!this.idempotencyStore) {
+      return;
+    }
+    const now = Date.now();
+    await this.idempotencyStore.save({
+      businessId,
+      idempotencyKey: opKey,
+      requestMethod: 'SYNC_OP',
+      requestPath: `/sync/op/${outcome.operationType}`,
+      requestHash: outcome.clientOperationUuid,
+      responseStatusCode: outcome.verdict === 'rejected' ? 403 : 200,
+      responseBody: outcome,
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + 30 * 24 * 60 * 60 * 1000).toISOString(),
     });
   }
 
@@ -2611,21 +4417,71 @@ export class CommerceService {
   ) {
     await this.assertActiveDevice(tenant, deviceId);
 
-    const results: Array<{
-      clientOperationUuid: string;
-      status: 'applied' | 'conflict';
-      entityId?: string;
-      conflictId?: string;
-      reason?: string;
-    }> = [];
+    const results: SyncOperationOutcome[] = [];
 
     for (const op of input.operations) {
+      const effectiveIdempotencyKey = op.idempotencyKey ?? op.clientOperationUuid;
+      const opStoreKey = `syncop:${op.operationType}:${effectiveIdempotencyKey}`;
+
+      // 1. Per-operation idempotency replay guard (survives partial batch drops & repeated retries)
+      if (this.idempotencyStore) {
+        const existingOp = await this.idempotencyStore.get(tenant.businessId, opStoreKey);
+        if (existingOp && existingOp.responseBody) {
+          const cached = existingOp.responseBody as SyncOperationOutcome;
+          results.push({ ...cached, duplicate: true });
+          continue;
+        }
+      }
+
+      // 2. Strict live per-operation RBAC verification (frontend hides UI, backend enforces truth)
+      const requiredPerm = this.getRequiredPermissionForSyncOp(op.operationType);
+      if (!tenantHasPermission(tenant, requiredPerm)) {
+        const reason = `Unauthorized offline operation "${op.operationType}": missing permission "${requiredPerm}".`;
+        await this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
+          await tx.recordAudit({
+            businessId: tenant.businessId,
+            actorUserId: tenant.userId,
+            actorRole: tenant.role,
+            action: 'sync.operation_rejected_unauthorized',
+            entityType: op.operationType,
+            entityId: op.clientOperationUuid,
+            metadata: {
+              deviceId,
+              clientOperationUuid: op.clientOperationUuid,
+              idempotencyKey: effectiveIdempotencyKey,
+              requiredPermission: requiredPerm,
+            },
+          });
+        });
+
+        const rejectedOutcome: SyncOperationOutcome = {
+          clientOperationUuid: op.clientOperationUuid,
+          idempotencyKey: effectiveIdempotencyKey,
+          operationType: op.operationType,
+          status: 'rejected',
+          verdict: 'rejected',
+          errorCode: 'PERMISSION_DENIED',
+          reason,
+        };
+        results.push(rejectedOutcome);
+        continue;
+      }
+
+      // 3. Execute authoritative server validation & transactional posting
       try {
         if (op.operationType === 'offline_sale') {
           const outcome = await this.repo.runTenantTransaction(
             tenant.businessId,
             tenant.userId,
             async (tx) => {
+              const existingSale = await tx.findSaleByClientUuid(
+                tenant.businessId,
+                op.payload.clientSaleUuid ?? op.clientOperationUuid,
+              );
+              if (existingSale) {
+                return { sale: existingSale, conflict: null, duplicate: true };
+              }
+
               const saleResult = await this.executeSaleInTx(
                 tx,
                 tenant,
@@ -2651,28 +4507,96 @@ export class CommerceService {
                   resolutionNote: null,
                   resolvedBy: null,
                   resolvedAt: null,
-                  payload: { saleId: saleResult.sale.id, saleNumber: saleResult.sale.saleNumber },
+                  payload: {
+                    saleId: saleResult.sale.id,
+                    saleNumber: saleResult.sale.saleNumber,
+                    offlineReceiptNumber: op.payload.offlineReceiptNumber ?? null,
+                    totalAmount: saleResult.sale.totalAmount,
+                    items: saleResult.sale.items.map((item) => ({
+                      productId: item.productId,
+                      productName: item.productNameSnapshot,
+                      quantity: item.quantity,
+                    })),
+                  },
                   createdAt: new Date().toISOString(),
                 });
+                await tx.recordAudit({
+                  businessId: tenant.businessId,
+                  actorUserId: tenant.userId,
+                  actorRole: tenant.role,
+                  action: 'sync_conflict.created',
+                  entityType: 'sync_conflict',
+                  entityId: conflict.id,
+                  metadata: {
+                    reason: conflict.reason,
+                    saleId: saleResult.sale.id,
+                    saleNumber: saleResult.sale.saleNumber,
+                    clientOperationUuid: op.clientOperationUuid,
+                    deviceId,
+                  },
+                });
               }
-              return { sale: saleResult.sale, conflict };
+              return { sale: saleResult.sale, conflict, duplicate: false };
             },
           );
 
-          results.push({
+          const saleOutcome: SyncOperationOutcome = {
             clientOperationUuid: op.clientOperationUuid,
+            idempotencyKey: effectiveIdempotencyKey,
+            operationType: op.operationType,
             status: outcome.conflict ? 'conflict' : 'applied',
+            verdict: outcome.conflict ? 'conflict' : 'accepted',
+            duplicate: outcome.duplicate || undefined,
             entityId: outcome.sale.id,
+            receiptNumber: outcome.sale.saleNumber,
             conflictId: outcome.conflict?.id,
             reason: outcome.conflict?.reason,
-          });
+          };
+          await this.saveSyncOpOutcome(tenant.businessId, opStoreKey, saleOutcome);
+          results.push(saleOutcome);
+        } else if (op.operationType === 'offline_expense') {
+          if (op.payload.attachmentId) {
+            throw new ApiError(
+              400,
+              'VALIDATION_ERROR',
+              'Receipt file attachments require an active internet connection and cannot be uploaded offline.',
+            );
+          }
+          const createdExpense = await this.createExpense(tenant, op.payload);
+          const expenseOutcome: SyncOperationOutcome = {
+            clientOperationUuid: op.clientOperationUuid,
+            idempotencyKey: effectiveIdempotencyKey,
+            operationType: op.operationType,
+            status: 'applied',
+            verdict: 'accepted',
+            entityId: createdExpense.id,
+          };
+          await this.saveSyncOpOutcome(tenant.businessId, opStoreKey, expenseOutcome);
+          results.push(expenseOutcome);
+        } else if (op.operationType === 'offline_stock_movement') {
+          const adjusted = await this.createStockAdjustment(tenant, op.payload);
+          const movementOutcome: SyncOperationOutcome = {
+            clientOperationUuid: op.clientOperationUuid,
+            idempotencyKey: effectiveIdempotencyKey,
+            operationType: op.operationType,
+            status: 'applied',
+            verdict: 'accepted',
+            entityId: adjusted.movement.id,
+          };
+          await this.saveSyncOpOutcome(tenant.businessId, opStoreKey, movementOutcome);
+          results.push(movementOutcome);
         } else if (op.operationType === 'offline_customer_create') {
           const created = await this.createCustomer(tenant, op.payload);
-          results.push({
+          const customerOutcome: SyncOperationOutcome = {
             clientOperationUuid: op.clientOperationUuid,
+            idempotencyKey: effectiveIdempotencyKey,
+            operationType: op.operationType,
             status: 'applied',
+            verdict: 'accepted',
             entityId: created.id,
-          });
+          };
+          await this.saveSyncOpOutcome(tenant.businessId, opStoreKey, customerOutcome);
+          results.push(customerOutcome);
         } else {
           const debtPayment = await this.repo.runTenantTransaction(
             tenant.businessId,
@@ -2680,48 +4604,119 @@ export class CommerceService {
             (tx) =>
               this.collectDebtPaymentInTx(tx, tenant, op.customerId, op.payload, op.occurredAt),
           );
-          results.push({
+          const debtOutcome: SyncOperationOutcome = {
             clientOperationUuid: op.clientOperationUuid,
+            idempotencyKey: effectiveIdempotencyKey,
+            operationType: op.operationType,
             status: 'applied',
+            verdict: 'accepted',
             entityId: debtPayment.id,
-          });
+          };
+          await this.saveSyncOpOutcome(tenant.businessId, opStoreKey, debtOutcome);
+          results.push(debtOutcome);
         }
       } catch (err) {
+        const isApiErr = err instanceof ApiError;
+        const errorCode = isApiErr ? err.code : 'VALIDATION_ERROR';
+        const errorMessage = err instanceof Error ? err.message : 'Offline sync error';
+
+        // Permission or hard validation failures are rejected cleanly & preserved locally;
+        // state conflicts (stock/overpayment/credit limit) open durable server sync_conflicts.
+        if (isApiErr && errorCode === 'PERMISSION_DENIED') {
+          await this.repo.runTenantTransaction(tenant.businessId, tenant.userId, async (tx) => {
+            await tx.recordAudit({
+              businessId: tenant.businessId,
+              actorUserId: tenant.userId,
+              actorRole: tenant.role,
+              action: 'sync.operation_rejected_unauthorized',
+              entityType: op.operationType,
+              entityId: op.clientOperationUuid,
+              metadata: { deviceId, errorCode, errorMessage },
+            });
+          });
+          results.push({
+            clientOperationUuid: op.clientOperationUuid,
+            idempotencyKey: effectiveIdempotencyKey,
+            operationType: op.operationType,
+            status: 'rejected',
+            verdict: 'rejected',
+            errorCode,
+            reason: errorMessage,
+          });
+          continue;
+        }
+
+        const conflictReason =
+          errorCode === 'INSUFFICIENT_STOCK'
+            ? ('insufficient_stock_oversell' as const)
+            : ('validation_error' as const);
+
         const conflict = await this.repo.runTenantTransaction(
           tenant.businessId,
           tenant.userId,
-          async (tx) =>
-            tx.insertSyncConflict({
+          async (tx) => {
+            const inserted = await tx.insertSyncConflict({
               id: randomUUID(),
               businessId: tenant.businessId,
               deviceId,
               clientOperationUuid: op.clientOperationUuid,
               entityType: op.operationType,
-              reason: 'validation_error',
+              reason: conflictReason,
               status: 'open',
               resolutionAction: null,
               resolutionNote: null,
               resolvedBy: null,
               resolvedAt: null,
               payload: {
-                errorMessage: err instanceof Error ? err.message : 'Offline sync error',
+                errorCode,
+                errorMessage,
+                occurredAt: op.occurredAt,
               },
               createdAt: new Date().toISOString(),
-            }),
+            });
+            await tx.recordAudit({
+              businessId: tenant.businessId,
+              actorUserId: tenant.userId,
+              actorRole: tenant.role,
+              action: 'sync_conflict.created',
+              entityType: 'sync_conflict',
+              entityId: inserted.id,
+              metadata: {
+                reason: inserted.reason,
+                errorCode,
+                clientOperationUuid: op.clientOperationUuid,
+                deviceId,
+              },
+            });
+            return inserted;
+          },
         );
-        results.push({
+
+        const conflictOutcome: SyncOperationOutcome = {
           clientOperationUuid: op.clientOperationUuid,
+          idempotencyKey: effectiveIdempotencyKey,
+          operationType: op.operationType,
           status: 'conflict',
+          verdict: 'conflict',
           conflictId: conflict.id,
-          reason: conflict.reason,
-        });
+          errorCode,
+          reason: `${conflictReason}: ${errorMessage}`,
+        };
+        await this.saveSyncOpOutcome(tenant.businessId, opStoreKey, conflictOutcome);
+        results.push(conflictOutcome);
       }
     }
 
+    const appliedCount = results.filter((r) => r.status === 'applied').length;
+    const conflictCount = results.filter((r) => r.status === 'conflict').length;
+    const rejectedCount = results.filter((r) => r.status === 'rejected').length;
+
     return {
       processedCount: results.length,
-      appliedCount: results.filter((r) => r.status === 'applied').length,
-      conflictCount: results.filter((r) => r.status === 'conflict').length,
+      appliedCount,
+      acceptedCount: appliedCount,
+      conflictCount,
+      rejectedCount,
       results,
     };
   }

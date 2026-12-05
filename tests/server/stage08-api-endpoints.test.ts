@@ -507,10 +507,10 @@ describe('Stage 08 Versioned /api/v1 Endpoints, Atomic Financials, Idempotency &
       });
     const prodId = pRes.body.data.product.id;
 
-    // Create customer
+    // Create customer (Owner sets creditLimit per credit-governance RBAC)
     const cRes = await request(app)
       .post('/api/v1/customers')
-      .set('Authorization', 'Bearer jwt-cashier-a')
+      .set('Authorization', 'Bearer jwt-owner-a')
       .set('X-Business-ID', BIZ_ALPHA)
       .set('Idempotency-Key', randomUUID())
       .send({ fullName: 'Chidi Okafor', phone: '+2348011112222', creditLimit: '5000.00' });

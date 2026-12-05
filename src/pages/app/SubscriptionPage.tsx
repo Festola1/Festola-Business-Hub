@@ -1,6 +1,7 @@
 import { CheckCircle2, CreditCard, ExternalLink, ShieldCheck } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { useSearchParams } from 'react-router';
+import { CloudOnlyNotice } from '../../components/pwa/CloudOnlyNotice';
 import { Button } from '../../components/ui/Button';
 import {
   AlertBanner,
@@ -13,6 +14,7 @@ import {
 import { FormField, Input } from '../../components/ui/FormControls';
 import { useToast } from '../../components/ui/ToastProvider';
 import { useAuth } from '../../contexts/AuthContext';
+import { useOnlineStatus } from '../../hooks/useOnlineStatus';
 import {
   fetchSubscriptionInvoices,
   fetchSubscriptionPlans,
@@ -26,6 +28,7 @@ import { fetchCurrentSubscription, type SubscriptionUsageSummary } from '../../l
 
 export default function SubscriptionPage() {
   const { accessToken, activeMembership, refreshAccount, tenantEpoch } = useAuth();
+  const isOnline = useOnlineStatus();
   const { pushToast } = useToast();
   const [searchParams] = useSearchParams();
 
@@ -48,8 +51,14 @@ export default function SubscriptionPage() {
   const [verifying, setVerifying] = useState(false);
 
   useEffect(() => {
-    if (!accessToken || !activeMembership) {
-      return;
+    if (!isOnline || !accessToken || !activeMembership) {
+      let cancelled = false;
+      void Promise.resolve().then(() => {
+        if (!cancelled) setLoading(false);
+      });
+      return () => {
+        cancelled = true;
+      };
     }
     let cancelled = false;
 
@@ -76,7 +85,7 @@ export default function SubscriptionPage() {
     return () => {
       cancelled = true;
     };
-  }, [accessToken, activeMembership, reloadTick, tenantEpoch]);
+  }, [accessToken, activeMembership, isOnline, reloadTick, tenantEpoch]);
 
   const handleCheckout = async (planCode: string) => {
     if (!accessToken || !activeMembership) {
@@ -141,6 +150,13 @@ export default function SubscriptionPage() {
         title="Subscription & Billing"
         description="Server-verified NGN subscriptions (Paystack checkout integrated; Flutterwave gateway ready), capacity usage, and invoice history. Real payments are never simulated."
       />
+
+      {!isOnline && (
+        <CloudOnlyNotice
+          featureName="Subscription verification & Paystack billing"
+          description="Checking live subscription entitlements, opening Paystack checkout, and verifying payment references require an active internet connection. Payment credentials are never stored offline."
+        />
+      )}
 
       {loading ? (
         <LoadingSkeleton rows={5} label="Loading subscription and billing catalog..." />
@@ -305,6 +321,7 @@ export default function SubscriptionPage() {
                         <Button
                           variant={isCurrent ? 'secondary' : 'primary'}
                           fullWidth
+                          disabled={!isOnline}
                           loading={checkoutPlanCode === plan.planCode}
                           onClick={() => void handleCheckout(plan.planCode)}
                         >
@@ -345,7 +362,7 @@ export default function SubscriptionPage() {
                 type="submit"
                 variant="primary"
                 loading={verifying}
-                disabled={!verifyRef.trim()}
+                disabled={!verifyRef.trim() || !isOnline}
               >
                 Verify payment
               </Button>

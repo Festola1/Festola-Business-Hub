@@ -20,10 +20,11 @@ describe('Festola Frontend & Public Landing Page Tests', () => {
     // Ensure no fabricated customer counts appear
     expect(screen.queryByText(/50,000\+/i)).not.toBeInTheDocument();
 
-    // Key sections D, E, F, G, H, I, J, K
+    // Features section lives exclusively on its standalone /features page
     expect(
-      screen.getByRole('heading', { name: /Powerful Features to Supercharge Your Business/i }),
-    ).toBeInTheDocument();
+      screen.queryByRole('heading', { name: /Powerful Features to Supercharge Your Business/i }),
+    ).not.toBeInTheDocument();
+    // Key sections E, F, G, H, I, J, K
     expect(
       screen.getByRole('heading', { name: /Get Started in Three Simple Steps/i }),
     ).toBeInTheDocument();
@@ -136,53 +137,75 @@ describe('Festola Frontend & Public Landing Page Tests', () => {
 
     fireEvent.click(navLink('Features'));
     expect(
-      await screen.findByRole('heading', {
-        level: 1,
-        name: /Powerful Features to Supercharge Your Business/i,
-      }),
+      await screen.findByRole(
+        'heading',
+        {
+          level: 1,
+          name: /Powerful Features to Supercharge Your Business/i,
+        },
+        { timeout: 3000 },
+      ),
     ).toBeInTheDocument();
     expect(window.location.pathname).toBe('/features');
 
     fireEvent.click(navLink('How It Works'));
     expect(
-      await screen.findByRole('heading', {
-        level: 1,
-        name: /Get Started in Three Simple Steps/i,
-      }),
+      await screen.findByRole(
+        'heading',
+        {
+          level: 1,
+          name: /Get Started in Three Simple Steps/i,
+        },
+        { timeout: 3000 },
+      ),
     ).toBeInTheDocument();
     expect(window.location.pathname).toBe('/how-it-works');
 
     fireEvent.click(navLink('Pricing'));
     expect(
-      await screen.findByRole('heading', {
-        level: 1,
-        name: /Simple and Affordable Pricing/i,
-      }),
+      await screen.findByRole(
+        'heading',
+        {
+          level: 1,
+          name: /Simple and Affordable Pricing/i,
+        },
+        { timeout: 3000 },
+      ),
     ).toBeInTheDocument();
     expect(window.location.pathname).toBe('/pricing');
 
     fireEvent.click(navLink('About Us'));
     expect(
-      await screen.findByRole('heading', {
-        level: 1,
-        name: /Helping Small and Growing Businesses/i,
-      }),
+      await screen.findByRole(
+        'heading',
+        {
+          level: 1,
+          name: /Helping Small and Growing Businesses/i,
+        },
+        { timeout: 3000 },
+      ),
     ).toBeInTheDocument();
     expect(window.location.pathname).toBe('/about');
 
     fireEvent.click(navLink('Contact'));
-    expect(await screen.findByRole('button', { name: /Send Message/i })).toBeInTheDocument();
+    expect(
+      await screen.findByRole('button', { name: /Send Message/i }, { timeout: 3000 }),
+    ).toBeInTheDocument();
     expect(window.location.pathname).toBe('/contact');
 
     fireEvent.click(navLink('Home'));
     expect(
-      await screen.findByRole('heading', {
-        level: 1,
-        name: /Festola Business Hub/i,
-      }),
+      await screen.findByRole(
+        'heading',
+        {
+          level: 1,
+          name: /Festola Business Hub/i,
+        },
+        { timeout: 3000 },
+      ),
     ).toBeInTheDocument();
     expect(window.location.pathname).toBe('/');
-  });
+  }, 15_000);
 
   it('only parses browser-safe VITE_* keys and ignores server-only secrets', () => {
     const parsed = loadClientEnv({

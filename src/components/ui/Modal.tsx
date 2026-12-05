@@ -10,6 +10,7 @@ export interface ModalProps {
   title: string;
   description?: string;
   variant?: 'dialog' | 'drawer-left';
+  size?: 'md' | 'lg';
   children: ReactNode;
 }
 
@@ -25,6 +26,7 @@ export function Modal({
   title,
   description,
   variant = 'dialog',
+  size = 'md',
   children,
 }: ModalProps) {
   const titleId = useId();
@@ -128,6 +130,8 @@ export function Modal({
     );
   }
 
+  const widthClass = size === 'lg' ? 'max-w-3xl max-h-[90vh] overflow-y-auto' : 'max-w-md';
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
       <div className="fixed inset-0" onClick={onClose} aria-hidden="true" />
@@ -138,7 +142,7 @@ export function Modal({
         aria-labelledby={titleId}
         aria-describedby={description ? descriptionId : undefined}
         tabIndex={-1}
-        className="relative z-10 w-full max-w-md rounded-lg border border-[#E4E4E7] bg-white p-6 focus:outline-none"
+        className={`relative z-10 w-full ${widthClass} rounded-lg border border-[#E4E4E7] bg-white p-6 focus:outline-none`}
       >
         <div className="flex items-start justify-between gap-4">
           <div>

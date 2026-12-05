@@ -64,7 +64,7 @@ export function createReportsRouter(deps: DomainRouterDeps): Router {
   router.get(
     '/reports/inventory-valuation',
     deps.requireTenant,
-    requirePermission('reports.view_basic'),
+    requirePermission('reports.view_inventory'),
     requirePermission('products.view_cost'),
     deps.rateLimiters.reports,
     asyncHandler(async (req, res) => {
@@ -87,7 +87,7 @@ export function createReportsRouter(deps: DomainRouterDeps): Router {
   router.get(
     '/reports/export',
     deps.requireTenant,
-    requirePermission('reports.view_basic'),
+    requirePermission('reports.export'),
     deps.rateLimiters.reports,
     asyncHandler(async (req, res) => {
       const query = parseQuery(ReportExportQuerySchema, req.query);

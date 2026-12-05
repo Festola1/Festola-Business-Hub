@@ -79,7 +79,7 @@ import {
   saveDashboardSnapshot,
   type DashboardCachedSnapshot,
 } from '../../lib/offline-store';
-import { canRoleAccess } from '../../lib/permissions';
+import { canMembershipAccess } from '../../lib/permissions';
 import { MODULE_INTEGRATION_REGISTRY, useWorkspaceEventTick } from '../../lib/workspace-events';
 
 type RangeKey = '7d' | '30d' | '90d' | '12m';
@@ -266,13 +266,12 @@ export default function DashboardPage() {
 
   const activeBusinessId = activeMembership?.businessId ?? null;
   const activeUserId = profile?.id ?? activeMembership?.userId ?? null;
-  const role = activeMembership?.role ?? 'cashier';
-  const canViewReports = canRoleAccess(role, 'reports.view_basic');
-  const canManageInventory = canRoleAccess(role, 'inventory.receive_and_adjust');
-  const canManageExpenses = canRoleAccess(role, 'expenses.manage');
-  const canCollectDebt = canRoleAccess(role, 'debts.collect');
-  const canManageSettings = canRoleAccess(role, 'settings.manage');
-  const canManageBilling = canRoleAccess(role, 'billing.manage');
+  const canViewReports = canMembershipAccess(activeMembership, 'reports.view_basic');
+  const canManageInventory = canMembershipAccess(activeMembership, 'inventory.receive_and_adjust');
+  const canManageExpenses = canMembershipAccess(activeMembership, 'expenses.create');
+  const canCollectDebt = canMembershipAccess(activeMembership, 'debts.collect');
+  const canManageSettings = canMembershipAccess(activeMembership, 'settings.manage');
+  const canManageBilling = canMembershipAccess(activeMembership, 'billing.manage');
 
   // Subscribe reactively to all domain mutations in the active workspace
   const reactiveTick = useWorkspaceEventTick(activeBusinessId, [

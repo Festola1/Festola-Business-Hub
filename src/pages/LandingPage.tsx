@@ -14,7 +14,6 @@ import { DemoPreviewModal } from '../components/marketing/DemoPreviewModal';
 import { HeroBackgroundLayer, HeroMobilePhoto } from '../components/marketing/HeroProductShowcase';
 import {
   FAQ_ITEMS,
-  FEATURE_CARDS,
   HOW_IT_WORKS_STEPS,
   SUPPORTED_INDUSTRIES,
   TRUST_BENEFITS,
@@ -195,55 +194,6 @@ export default function LandingPage() {
                   );
                 })}
               </div>
-            </div>
-          </div>
-        </section>
-
-        {/* SECTION D: FEATURES SECTION */}
-        <section id="features" className="scroll-mt-20 bg-[#F8F8FA] py-20 sm:py-24">
-          <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-            <div className="mx-auto max-w-3xl text-center">
-              <p className="text-xs font-bold uppercase tracking-widest text-[#D90000]">
-                Platform Capabilities
-              </p>
-              <h2 className="mt-2.5 text-3xl font-extrabold tracking-tight text-[#151B2B] sm:text-4xl">
-                Powerful Features to Supercharge Your Business
-              </h2>
-              <p className="mt-3 text-base leading-relaxed text-[#4B5565] sm:text-lg">
-                Everything you need to run a more organised and profitable business.
-              </p>
-            </div>
-
-            <div className="mt-12 grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-              {FEATURE_CARDS.map((feature) => {
-                const Icon = feature.icon;
-                return (
-                  <article
-                    key={feature.title}
-                    className="group rounded-2xl border border-[#E5E7EB] bg-white p-6 shadow-2xs transition-all duration-200 hover:-translate-y-1 hover:border-[#D90000]/35 hover:shadow-md"
-                  >
-                    <span
-                      className={`inline-flex h-12 w-12 items-center justify-center rounded-xl transition-transform duration-200 group-hover:scale-105 ${feature.accent}`}
-                    >
-                      <Icon className="h-6 w-6" aria-hidden="true" />
-                    </span>
-                    <h3 className="mt-4 text-base font-bold text-[#151B2B]">{feature.title}</h3>
-                    <p className="mt-2 text-sm leading-relaxed text-[#4B5565]">
-                      {feature.description}
-                    </p>
-                  </article>
-                );
-              })}
-            </div>
-
-            <div className="mt-10 text-center">
-              <Link
-                to="/features"
-                className="inline-flex items-center gap-2 rounded-xl border border-[#D90000] bg-white px-6 py-3 text-sm font-semibold text-[#D90000] transition-colors hover:bg-[#D90000] hover:text-white"
-              >
-                Explore All Features in Detail
-                <ArrowRight className="h-4 w-4" aria-hidden="true" />
-              </Link>
             </div>
           </div>
         </section>
